@@ -17,6 +17,7 @@ const (
 	ProviderFeatureWatchRoots           = "watch roots"
 	ProviderFeatureActivityHints        = "activity hints"
 	ProviderFeatureChangedPathRelevance = "changed path relevance"
+	ProviderFeatureScopedDiscovery      = "scoped discovery"
 )
 
 // ErrUnsupportedProviderFeature identifies optional provider behavior that is
@@ -110,12 +111,18 @@ type StoredFingerprintProvider interface {
 }
 
 // ParseSourceSizer reports all bytes a full parse may read, including companion
-// sources. A negative size means unknown. It affects memory admission and
-// staging, never stored fingerprints or offsets. Providers without this
-// capability use the discovered source's size.
+// sources. A negative size means unknown. Returning ErrUseDefaultParseSourceSize
+// defers to the engine's default discovered-source sizing (for example, shared
+// SQLite container member-share estimates on hybrid providers). It affects
+// memory admission and staging, never stored fingerprints or offsets. Providers
+// without this capability use the discovered source's size.
 type ParseSourceSizer interface {
 	ParseSourceSize(context.Context, SourceRef) (int64, error)
 }
+
+// ErrUseDefaultParseSourceSize tells callers of ParseSourceSizer to keep the
+// engine's default discovered-source size estimate for this source.
+var ErrUseDefaultParseSourceSize = errors.New("use default parse source size")
 
 // SourceFingerprints, and normalized ParseResults without knowing whether the
 // backing data is a file, virtual DB row, sidecar set, remote canonical path, or
@@ -232,6 +239,8 @@ type ReconciliationSourceStateProvider interface {
 type ReconciliationSourceRank struct {
 	Class   int64
 	Recency int64
+	// TieBreak resolves provider-specific representation preferences after recency.
+	TieBreak int64
 	// Path breaks otherwise equal ranks in favor of the smaller path.
 	// Providers that do not rank by path leave it empty.
 	Path string
@@ -1109,6 +1118,11 @@ type IncrementalRequest struct {
 	// means cold-start reconstruction. A seed the provider cannot decode
 	// must be treated as IncrementalNeedsFullParse.
 	Seed []byte
+	// ForbidPrefixRescan makes a provider whose in-memory cursor missed
+	// return ErrIncrementalPrefixNotReserved before reading the committed
+	// prefix. The zero value permits the rescan; the sync engine sets it
+	// until it has reserved memory for one.
+	ForbidPrefixRescan bool
 	// LastEntryUUID is the UUID of the last entry stored for this
 	// session, used by DAG-aware parsers (Claude) to detect when an
 	// appended tail forks away from the stored tip and must trigger a
@@ -1154,11 +1168,18 @@ type IncrementalRequest struct {
 	StoredSessionName *string
 	// StoredPRLinks lets repeated PR URLs stay incremental; nil reparses any appended valid pr-link.
 	StoredPRLinks map[string]struct{}
-	// StoredPendingUsageOrdinal is the last assistant message without token
-	// usage in the current turn, as resolved from the committed transcript.
-	// Codex uses it to attach a token_count that follows a late tool result
-	// without re-reading or rebuilding the committed prefix.
+	// PersistedToolResultSizes bounds each saved tool output a Claude parse
+	// resolves to the size the engine reserved memory for. A larger output is
+	// left unresolved; nil leaves reads at the 16 MiB cap.
+	PersistedToolResultSizes map[string]int64
+	// StoredPendingUsageOrdinal is the newest usage-less non-reasoning assistant
+	// in the current turn. Codex uses it to attach a late token count; reasoning
+	// is eligible only while newest, as in CodexCollectingSink.
 	StoredPendingUsageOrdinal *int
+	// StoredReasoningOrdinal is the newest assistant when it is usage-less reasoning.
+	StoredReasoningOrdinal *int
+	// StoredUsageTargetsExact permits a usage-only row when neither stored target exists.
+	StoredUsageTargetsExact bool
 }
 
 // IncrementalOutcome is the append-only parse output.
@@ -1181,6 +1202,7 @@ type IncrementalOutcome struct {
 	HasPeakContextTokens bool
 	TerminationStatus    *TerminationStatus
 	ForceReplace         bool
+	FullParseReason      string
 }
 
 // IncrementalStatus describes how an incremental parse attempt should proceed.
@@ -1198,6 +1220,32 @@ const (
 // replaces stored rows. It is provider-agnostic; parser-internal
 // fallbacks (Claude, Codex) are mapped to it at the provider seam.
 var ErrIncrementalNeedsFullParse = errors.New("incremental parse: appended lines require a replacing full parse")
+
+type fullParseError struct {
+	sentinel error
+	reason   string
+}
+
+func (e *fullParseError) Error() string                  { return e.sentinel.Error() + ": " + e.reason }
+func (e *fullParseError) Unwrap() error                  { return e.sentinel }
+func needsFullParse(sentinel error, reason string) error { return &fullParseError{sentinel, reason} }
+
+// FullParseReason returns the reason attached to an incremental fallback.
+func FullParseReason(err error) string {
+	if fallback, ok := errors.AsType[*fullParseError](err); ok {
+		return fallback.reason
+	}
+	return ""
+}
+
+// IncrementalFullParse attaches a reason to the provider-independent fallback.
+func IncrementalFullParse(reason string) error {
+	return needsFullParse(ErrIncrementalNeedsFullParse, reason)
+}
+
+// ErrIncrementalPrefixNotReserved reports that resuming needs a committed
+// prefix rescan the caller has not reserved memory for.
+var ErrIncrementalPrefixNotReserved = errors.New("incremental parse: prefix rescan not reserved")
 
 // ProviderFactories returns one provider factory for every registered agent.
 func ProviderFactories() []ProviderFactory {
@@ -1282,6 +1330,8 @@ func providerFactoryForDef(def AgentDef) ProviderFactory {
 		return newAugureDesktopProviderFactory(def)
 	case AgentGrok:
 		return newGrokProviderFactory(def)
+	case AgentFactory:
+		return newFactoryProviderFactory(def)
 	case AgentGoose:
 		return newGooseProviderFactory(def)
 	case AgentIflow:
@@ -1290,7 +1340,7 @@ func providerFactoryForDef(def AgentDef) ProviderFactory {
 		return newGptmeProviderFactory(def)
 	case AgentGemini:
 		return newGeminiProviderFactory(def)
-	case AgentGeminiApps:
+	case AgentGeminiApps, AgentGrokWeb:
 		return newImportOnlyProviderFactory(def)
 	case AgentKimi:
 		return newKimiProviderFactory(def)
@@ -1316,7 +1366,7 @@ func providerFactoryForDef(def AgentDef) ProviderFactory {
 		return newOpenCodeProviderFactory(def)
 	case AgentOpenCodeReview:
 		return newOpenCodeReviewProviderFactory(def)
-	case AgentOMP, AgentOMO, AgentStepCode:
+	case AgentOMP, AgentOMO, AgentStepCode, AgentDirectAPI:
 		return newPiProviderFactory(def)
 	case AgentOpenClaw:
 		return newOpenClawProviderFactory(def)
@@ -1330,6 +1380,8 @@ func providerFactoryForDef(def AgentDef) ProviderFactory {
 		return newFxProviderFactory(def)
 	case AgentTau:
 		return newTauProviderFactory(def)
+	case AgentMusePersonal:
+		return newMusePersonalProviderFactory(def)
 	case AgentMuse:
 		return newMuseProviderFactory(def)
 	case AgentPrimeAgent:

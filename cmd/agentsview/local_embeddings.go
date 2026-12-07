@@ -11,7 +11,6 @@ import (
 	"go.kenn.io/kit/embedclient"
 	"go.kenn.io/kit/embedconfig"
 	"go.kenn.io/kit/embedlocal"
-	kitvec "go.kenn.io/kit/vector"
 
 	"go.kenn.io/agentsview/internal/config"
 )
@@ -50,21 +49,45 @@ func resolveLocalEmbeddings(ctx context.Context, server config.VectorEmbeddingsS
 	return localEmbeddingEndpoint(ctx, opts)
 }
 
-func prepareLocalEmbeddings(ctx context.Context, c config.VectorEmbeddingsConfig, name string, in *bufio.Scanner, out io.Writer) error {
-	_, server, err := c.Server(name)
+// prepareLocalEmbeddings asks before downloading the local model. When the
+// daemon reports setup it can finish, it skips the download so the build's
+// setup fallback asks once and the daemon downloads the model itself.
+func prepareLocalEmbeddings(ctx context.Context, cfg config.Config, name string, in *bufio.Scanner, out io.Writer) error {
+	_, server, err := cfg.Vector.Embeddings.Server(name)
 	if err != nil {
 		return err
 	}
-	_, err = resolveLocalEmbeddings(ctx, server, func(_ context.Context, size int64) (bool, error) {
-		return confirmScanned(in, out, fmt.Sprintf("Download approximately %d MB for local semantic search?", (size+999999)/1000000)), nil
+	setupPending := false
+	_, err = resolveLocalEmbeddings(ctx, server, func(ctx context.Context, size int64) (bool, error) {
+		_, setupPending = daemonSetupClient(ctx, cfg)
+		return !setupPending && confirmScanned(in, out, fmt.Sprintf("Download approximately %d MB for local semantic search?", downloadMegabytes(size))), nil
 	}, nil)
+	if setupPending {
+		return nil
+	}
 	return err
 }
 
-func lazyLocalEncoder(c config.VectorEmbeddingsConfig, name string, server config.VectorEmbeddingsServerConfig, role embedconfig.Role, retryRateLimits bool) kitvec.EncodeFunc {
+// daemonSetupClient returns the local daemon's client and whether it asks to
+// turn search on. An unavailable daemon or status counts as no pending setup.
+func daemonSetupClient(ctx context.Context, cfg config.Config) (embeddingsDaemonClient, bool) {
+	if !IsLocalDaemonActive(ctx, cfg.DataDir, cfg.AuthToken) {
+		return embeddingsDaemonClient{}, false
+	}
+	client, err := resolveEmbeddingsDaemonClient(ctx, cfg)
+	if err != nil {
+		return client, false
+	}
+	status, err := client.status(ctx)
+	return client, err == nil && status.Setup != nil && status.Setup.Action == "turn-on"
+}
+
+func downloadMegabytes(size int64) int64 { return (size + 999999) / 1000000 }
+
+func lazyLocalEncoder(c config.VectorEmbeddingsConfig, name string, server config.VectorEmbeddingsServerConfig, role embedconfig.Role, retryRateLimits bool) vectorEncoder {
 	var mu sync.Mutex
-	var cached *kitvec.EncodeFunc
-	return func(ctx context.Context, texts []string) ([][]float32, error) {
+	var cached *vectorEncoder
+	return vectorEncoder{Encode: func(ctx context.Context, texts []string) ([][]float32, error) {
 		mu.Lock()
 		current := cached
 		mu.Unlock()
@@ -88,7 +111,7 @@ func lazyLocalEncoder(c config.VectorEmbeddingsConfig, name string, server confi
 			current = cached
 			mu.Unlock()
 		}
-		vectors, err := (*current)(ctx, texts)
+		vectors, err := current.Encode(ctx, texts)
 		if _, ok := errors.AsType[*embedclient.TransportError](err); ok {
 			mu.Lock()
 			if cached == current {
@@ -97,5 +120,21 @@ func lazyLocalEncoder(c config.VectorEmbeddingsConfig, name string, server confi
 			mu.Unlock()
 		}
 		return vectors, err
-	}
+	}, Endpoint: func(ctx context.Context) (string, error) {
+		// A report reads the server search picked, or looks one up without
+		// picking it, so a later search still rediscovers after a restart.
+		mu.Lock()
+		current := cached
+		mu.Unlock()
+		if current != nil {
+			return current.Endpoint(ctx)
+		}
+		endpoint, err := localEmbeddingEndpoint(ctx, embedlocal.Options{SkipOllama: server.Local})
+		if err != nil {
+			return "", err
+		}
+		deployment := server
+		deployment.Endpoint = endpoint
+		return deployment.EmbedDeployment().Canonical()
+	}}
 }

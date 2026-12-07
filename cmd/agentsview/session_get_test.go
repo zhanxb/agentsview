@@ -124,6 +124,10 @@ func (s *stubGetService) ActivityReport(context.Context, service.ActivityReportR
 	panic("ActivityReport not expected")
 }
 
+func (s *stubGetService) TermTrends(context.Context, service.TermTrendsRequest) (*db.TrendsTermsResponse, error) {
+	panic("TermTrends not expected")
+}
+
 func (s *stubGetService) ToolAnalytics(context.Context, service.AnalyticsRequest) (*db.ToolsAnalyticsResponse, error) {
 	panic("ToolAnalytics not expected")
 }
@@ -856,6 +860,6 @@ func (s *stubGetService) SessionCommits(context.Context, string) (*db.SessionCom
 	panic("SessionCommits not expected")
 }
 
-func (s *stubGetService) CommitSessions(context.Context, []string) (*db.CommitSessionList, error) {
+func (s *stubGetService) CommitSessions(context.Context, []string, string) (*db.CommitSessionList, error) {
 	panic("CommitSessions not expected")
 }

@@ -51,6 +51,7 @@ type sessionUsageQuery struct {
 	SessionID string
 	OwnOnly   bool
 	NoSync    bool
+	Wait      bool
 }
 
 // dailyUsageReport is a daily usage result plus the sessions its token and
@@ -148,6 +149,7 @@ func resolveArchiveQueryTransport(
 	cfg *config.Config,
 	policy archiveQueryPolicy,
 ) (transport, error) {
+	cfg.CollectOnNoSync = true
 	if policy.AutoStart && !policy.NoSync {
 		// Queries that skip startup ingestion can read committed data
 		// while the daemon syncs after readiness.
@@ -155,7 +157,8 @@ func resolveArchiveQueryTransport(
 		return ensureTransportContext(ctx, cfg, transportIntentArchiveWrite, 0)
 	}
 	if policy.NoSync {
-		cfg.NoSync = true
+		cfg.NoSync = false
+		cfg.SkipInitialSync = true
 	}
 	return ensureTransportContext(ctx, cfg, transportIntentRead, 0)
 }
@@ -191,7 +194,7 @@ func openArchiveQueryDB(
 	readOnly bool,
 ) (*db.DB, *writeOwnerLock, error) {
 	if readOnly {
-		database, err := openReadOnlyDB(ctx, cfg)
+		database, err := openReadOnlyDBAllowScoped(ctx, cfg)
 		if err != nil {
 			return nil, nil, fmt.Errorf("opening database: %w", err)
 		}
@@ -257,6 +260,12 @@ func (b localArchiveQueryBackend) ActivityReport(
 	cfg ActivityReportConfig,
 ) (activity.Report, error) {
 	ensureFreshData(ctx, b.cfg, b.database, b.skipFreshData)
+	if b.offline {
+		pending, err := b.database.ScopedUpgradePending(ctx)
+		if err != nil || pending {
+			fmt.Fprintln(os.Stderr, apiclient.ArchiveStaleWarning)
+		}
+	}
 	return resolveActivityReportPriced(
 		ctx, cfg, b.database, b.cfg.CustomModelPricing,
 	)
@@ -267,11 +276,14 @@ func (b localArchiveQueryBackend) DailyUsage(
 	query dailyUsageQuery,
 ) (dailyUsageReport, error) {
 	ensureFreshData(ctx, b.cfg, b.database, b.skipFreshData)
+	upgradePending, err := b.database.ScopedUpgradePending(ctx)
+	if err != nil || upgradePending {
+		fmt.Fprintln(os.Stderr, apiclient.ArchiveStaleWarning)
+	}
 	ensureUsagePricing(
 		ctx, b.database, b.offline, b.cfg.CustomModelPricing,
 	)
 	filter := localDailyUsageFilter(query)
-	var err error
 	filter.Machine, err = db.ResolveMachineFilter(ctx, b.database, filter.Machine)
 	if err != nil {
 		return dailyUsageReport{}, err
@@ -330,6 +342,7 @@ func (b localArchiveQueryBackend) SessionUsage(
 	)
 
 	stale := b.database.NeedsResync()
+	upgradePending, upgradeErr := b.database.ScopedUpgradePending(ctx)
 	refreshIncomplete := stale && !b.skipFreshData && !query.NoSync
 	if known && !b.skipFreshData && !query.NoSync && !stale {
 		engine := sync.NewEngine(ctx, b.database, sync.EngineConfig{
@@ -339,7 +352,7 @@ func (b localArchiveQueryBackend) SessionUsage(
 			DisabledAgents:          b.cfg.DisabledAgents,
 			IncludeCwdPrefixes:      b.cfg.SyncIncludeCwdPrefixes,
 			ScanProtectedPaths:      b.cfg.ScanProtectedPaths,
-			Machine:                 b.cfg.InstallationID,
+			Machine:                 b.cfg.LocalSessionMachine(),
 			BlockedResultCategories: b.cfg.ResultContentBlockedCategories,
 			ArchiveContent:          b.cfg.ArchiveContent,
 		})
@@ -352,7 +365,7 @@ func (b localArchiveQueryBackend) SessionUsage(
 		if syncErr != nil {
 			refreshIncomplete = true
 			fmt.Fprintf(os.Stderr,
-				"warning: usage refresh incomplete; showing usage currently stored in the archive: %v\n", syncErr)
+				"warning: couldn't refresh usage; saved totals may be out of date: %v\n", syncErr)
 		}
 		// Flush pending debounced signal recomputes before the
 		// usage query reads the session.
@@ -380,6 +393,8 @@ func (b localArchiveQueryBackend) SessionUsage(
 	}
 	if stale && !b.skipFreshData && !query.NoSync {
 		fmt.Fprintln(os.Stderr, "warning: archive data version changed; showing stored usage until the archive is rebuilt")
+	} else if upgradeErr != nil || upgradePending {
+		fmt.Fprintln(os.Stderr, apiclient.ArchiveStaleWarning)
 	}
 	if len(u.UnpricedModels) > 0 && !b.offline {
 		refreshed, refErr := pricingrefresh.RefreshIfStale(

@@ -85,26 +85,49 @@ runner noise and fail loudly:
   (`internal/sync/watcher_test.go`) — watcher callbacks remain throttled and
   serialized, sustained writes make progress, event intake continues during a
   sync, and an event storm becomes a bounded full rescan.
+- `TestDarwinWatcherNativeDropReconcilesOnlyThatRoot`
+  (`internal/sync/watcher_darwin_test.go`, macOS only) — a dropped FSEvents
+  batch, or a storm of them, on one root reconciles only that root. It
+  registers no polling obligation, closes or recreates no stream, and every
+  root keeps delivering native events. Event-dependent trust is revoked before
+  the root is reconciled. `TestDarwinWatcherNativeDropRecoversHiddenRootLoss`
+  covers a drop that hid the root's removal or replacement: only that root
+  moves to polling.
+  `TestNativeDropTrustRevocationReverifiesSameStatOpenCodeStorage` shows the
+  per-root reconciliation re-reads a same-stat rewrite after that revocation.
+- `TestReconcileProviderRootsGroupedYieldsToWaitingSyncBetweenGroups`
+  (`internal/sync/grouped_reconcile_yield_test.go`) and the
+  `TestEngineSyncLock*` tests — every sync waiting on the engine lock when a
+  poll group ends runs before the next group starts, so a long poll pass
+  cannot starve watcher syncs.
+- `TestUnwatchedPollWaitsAfterAPassLongerThanTheInterval`
+  (`cmd/agentsview/poll_coordinator_scope_test.go`) — the unwatched-poll
+  cooldown is at least as long as the previous pass, so polling uses at most
+  about half of wall-clock time.
 - `TestCodexCursorCache`, `TestCodexCursorWarmColdParity`, and the cursor
   boundary tests in `internal/parser` — continuation state stays bounded and
   warm/cold parsing remains equivalent at safe offsets.
-- `TestCodexForkInventoryDoesNotAllocatePerUnchangedFile` (`internal/parser`) —
-  parsing another fork through the same provider factory must not enumerate
-  all unchanged rollout filenames again. Page creation and archival moves
-  still refresh the inventory through directory identity and modification
-  time.
-- `TestCodexForkInventoryFreshBatchDoesNotAllocatePerUnchangedFile`
-  (`internal/parser`) — each new sync batch reuses the thread index, including
-  its completion check. Allocations stay bounded as unrelated filenames grow.
-- `TestCodexForkParentTurnsReuseCombinedSet` (`internal/parser`) — parsing
-  another fork reuses the combined turn IDs from unchanged parent rollouts.
-  Allocation growth stays bounded as turns increase, including a parent with
-  more than 64 rollouts. `BenchmarkCodexForkParentTurns` measures that parse.
-- `TestCodexForkInventoryBatchDoesNotAllocatePerUnchangedDirectory`
-  (`internal/parser`) — warm forks in a sync batch must not walk unrelated
-  dated directories. `BenchmarkCodexForkParentDatedDirectories` compares 10
-  and 1,000 directories; parent file changes still invalidate cached turns,
-  and batch completion detects new pages.
+- `TestCodexForkInventoryFindsNewAndMovedPages` and
+  `TestCodexForkInventoryChangedDayTracksAddedAndRemovedPage`
+  (`internal/parser`) — page creation and archival moves refresh the inventory
+  through directory identity and modification time.
+  `BenchmarkCodexForkParentInventory` and `BenchmarkCodexForkInventoryChangedDay`
+  measure unchanged-file allocations (measured manually, outside
+  `BENCH_GATE_PACKAGES`).
+- `TestCodexForkInventoryParsesAndValidatesBatch` and
+  `TestCodexForkInventoryCompletionChecksOnlyUsedParents` (`internal/parser`) —
+  each new sync batch reuses the thread index, including its completion check.
+  `BenchmarkCodexForkInventoryFreshBatch` measures fresh-batch allocations as
+  unrelated filenames grow (measured manually).
+- `TestCodexForkParentTurnsCombinesPages` (`internal/parser`) — parsing another
+  fork combines turn IDs from unchanged parent rollouts, including a parent with
+  more than 64 rollouts. `BenchmarkCodexForkParentTurns` measures that parse and
+  combined-set reuse allocations.
+- `TestCodexForkInventoryBatchRechecksParentFiles` (`internal/parser`) — parent
+  file changes invalidate cached turns and batch completion detects new pages.
+  `BenchmarkCodexForkInventoryBatchDatedDirectories` and
+  `BenchmarkCodexForkParentDatedDirectories` measure dated-directory scaling
+  between 10 and 1,000 directories.
 - `TestCodexParentInventoryBatchRetriesUnchangedForks` (`internal/sync`) — a
   page restored during parsing leaves affected forks eligible for retry. A
   second sync after restart removes copied history even when the fork files
@@ -117,9 +140,11 @@ runner noise and fail loudly:
   Codex growth appends only new rows, late tool results update stored calls in
   place, and lifecycle metadata, incomplete records, title changes, and other
   retroactive updates preserve full-parse behavior.
-- `TestCountDuplicatePromptsAllocationGrowthStaysNearLinear`
-  (`internal/signals/heuristics_test.go`) — session-quality analysis must not
-  rebuild token sets for every pair of user prompts.
+- `TestCountDuplicatePromptsDistinctSharedPrefix` and
+  `TestCountDuplicatePromptsMatchesPairwiseReference`
+  (`internal/signals/heuristics_test.go`) — verify duplicate-prompt counting
+  against the pairwise reference. `BenchmarkCountDuplicatePromptsDistinct` (in
+  `BENCH_GATE_PACKAGES`) measures scaling as prompts grow.
 
 When you fix a performance bug, prefer adding a gate at this layer: expose or
 reuse a counter (`SyncStats`, `PhaseStats`, `AnomalyStats`, a swappable
@@ -183,12 +208,29 @@ package list, sample count, and per-tier iteration counts for these benchmarks:
 - `BenchmarkReconciliationSpoolAdd` and
   `BenchmarkReconciliationSpoolContainsSource` — candidate writes and
   membership lookups in the temporary discovery spool.
+- `BenchmarkDiscoveryDiskMap` — repeated lookups, replacements, and span appends
+  in a 10k-entry temporary parser index. Setup and SQL warmup stay outside the
+  timed loop.
+- `BenchmarkVisualStudioCopilotStreamingDiscovery` — a streaming discovery pass
+  over 4k synthetic spans for 1k conversations, including a fresh
+  reconciliation cache and its cleanup on every iteration.
 - `BenchmarkCodexStagingToolResult` — stage short tool results with their
   deduplication checks. Large result bodies can make SQL preparation a smaller
   share of the parse cost.
 - `BenchmarkVectorMirrorUpsert` — publish document metadata to the vector
   mirror, without embedding generation. Run it in `./internal/vector`, outside
   the default benchmark package set.
+- `BenchmarkCheckpointSourceHead`, `BenchmarkCheckpointAdvanceHead`, and
+  `BenchmarkCheckpointCapture` — read acknowledged raw-source heads, advance
+  them, and reserve/persist capture metadata with staged objects. The capture
+  cases contain one or 100 file entries sharing one object. Their fixtures
+  grow by one generation per iteration, so comparisons use fixed iteration
+  counts. They run in `./internal/rawcheckpoint`.
+- `BenchmarkReplayAdmission` and `BenchmarkSignedRequestDispatch` — durable
+  nonce admission and signed HTTP request verification through handler
+  dispatch. Request creation and signing stay outside the timer; retained
+  nonce counts grow during each sample, so comparisons use fixed iteration
+  counts.
 - `BenchmarkGetStats` — the repeatedly polled sidebar totals over 10k sessions.
   Computes all totals together so a refresh scans filtered sessions once.
 - `BenchmarkArchiveSessionReads` — session metadata, full session details, and
@@ -316,8 +358,7 @@ The detailed architecture and oracle requirements are in
 
 `BenchmarkCodexIncrementalCursor` lives in `internal/parser` and compares cold
 prefix reconstruction with an exact warm cursor. It is outside the local
-comparison target: `BENCH_GATE_PACKAGES` currently contains `./internal/sync`,
-`./internal/db`, `./internal/secrets`, and `./internal/signals`.
+comparison target; the [Makefile](../../Makefile) owns `BENCH_GATE_PACKAGES`.
 
 ### 3. Macro ratio gate (run manually, build tag `macrobench`)
 
@@ -393,5 +434,7 @@ also run as deterministic tests in the regular suite.
 
 The simulator's `--source-format opencode` mode covers SQLite metadata and
 full-digest scans, active-session polling, container events, and child-only part
-edits. `TestOpenCodeVirtualEventDoesNotRecheckUnrelatedMembers` bounds unchanged
-virtual-event work as the archive grows and checks deletion behavior.
+edits. `TestOpenCodeVirtualEventReconcilesRemovedMember` checks deletion
+reconciliation, and `BenchmarkOpenCodeVirtualEventSyncPath` (in
+`BENCH_GATE_PACKAGES`) measures unchanged virtual-event work as the archive
+grows.

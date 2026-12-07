@@ -18,6 +18,7 @@ type rawUsageStore struct {
 	db.Store
 	t                       *testing.T
 	exactErr, suffixErr     error
+	lookupErr               error
 	suffixCalls, usageCalls int
 	matches                 []string
 	retryErr                error
@@ -25,6 +26,10 @@ type rawUsageStore struct {
 	rawID, canonicalID      string
 	retryUsage              *db.SessionUsage
 	wantBreakdown           bool
+}
+
+func (s *rawUsageStore) GetSessionFull(context.Context, string) (*db.Session, error) {
+	return nil, s.lookupErr
 }
 
 func (s *rawUsageStore) GetSessionUsage(ctx context.Context, id string, breakdown bool) (*db.SessionUsage, error) {
@@ -118,6 +123,17 @@ func TestSessionUsageRawResolverErrors(t *testing.T) {
 	}
 }
 
+func TestSessionUsageRawAmbiguousHostedAliasUsesLiveServiceMatches(t *testing.T) {
+	store := &rawUsageStore{t: t, lookupErr: &db.SessionIdentityError{State: "ambiguous", Variants: []string{"stale-a~native", "stale-b~native"}}, matches: []string{"a~native", "b~native"}}
+	srv := &Server{db: store, sessions: service.NewReadOnlyBackend(store)}
+	_, err := srv.humaSessionUsage(context.WithValue(t.Context(), rawUsageContextKey{}, "request"), &sessionUsageInput{ID: "native"})
+	var usageErr *sessionUsageError
+	require.ErrorAs(t, err, &usageErr)
+	assert.Equal(t, 409, usageErr.Status)
+	assert.Equal(t, []string{"a~native", "b~native"}, usageErr.Body.Candidates)
+	assert.Equal(t, 1, store.suffixCalls)
+}
+
 type canonicalUsageStore struct {
 	db.Store
 	t        *testing.T
@@ -181,4 +197,16 @@ func TestSessionUsageExactAmbiguityBoundsCandidates(t *testing.T) {
 	assert.Equal(t, 409, usageErr.Status)
 	assert.Equal(t, "ambiguous_session_id", usageErr.Body.Code)
 	assert.Equal(t, []string{"a~native", "b~native", "c~native", "d~native", "e~native"}, usageErr.Body.Candidates)
+}
+
+func TestSessionUsageReturnsRetryable503WhileDataPreparing(t *testing.T) {
+	store := canonicalUsageStore{t: t, id: "codex:preparing", exactErr: fmt.Errorf("%w: usage data is preparing", db.ErrDataPreparing)}
+	srv := &Server{db: store, sessions: service.NewReadOnlyBackend(store)}
+	_, err := srv.humaSessionUsage(t.Context(), &sessionUsageInput{ID: "codex:preparing"})
+	var status huma.StatusError
+	require.ErrorAs(t, err, &status)
+	assert.Equal(t, 503, status.GetStatus())
+	var hdrErr huma.HeadersError
+	require.ErrorAs(t, err, &hdrErr)
+	assert.NotEmpty(t, hdrErr.GetHeaders().Get("Retry-After"))
 }

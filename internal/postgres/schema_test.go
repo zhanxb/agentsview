@@ -34,21 +34,26 @@ type schemaProbeQueryError struct {
 }
 
 type schemaProbeState struct {
-	mu                  sync.Mutex
-	informationQueries  int
-	execs               []string
-	queries             []string
-	execArgs            [][]driver.NamedValue
-	alterTableExecs     []string
-	currentSchema       string
-	existingColumnNames map[string][]string
-	existingTables      map[string]bool
-	existingIndexes     map[string]bool
-	syncMetadataKeys    map[string]bool
-	maxDataVersion      int
-	maxDataVersionErr   error
-	execErrors          []schemaProbeQueryError
-	queryErrors         []schemaProbeQueryError
+	mu                      sync.Mutex
+	informationQueries      int
+	execs                   []string
+	queries                 []string
+	execArgs                [][]driver.NamedValue
+	alterTableExecs         []string
+	currentSchema           string
+	serverVersion           string
+	existingColumnNames     map[string][]string
+	existingTables          map[string]bool
+	existingIndexes         map[string]bool
+	invalidIndexes          map[string]bool
+	advisoryLockBusy        bool
+	syncMetadataKeys        map[string]bool
+	hasLegacySourceMissing  bool
+	maxDataVersion          int
+	maxDataVersionErr       error
+	execErrors              []schemaProbeQueryError
+	queryErrors             []schemaProbeQueryError
+	noUnfilledUsageCounters bool
 }
 
 var (
@@ -170,7 +175,42 @@ func (c *schemaProbeConn) QueryContext(
 	}
 	switch {
 	case strings.Contains(normalized, "select version()"):
-		return &schemaProbeRows{columns: []string{"version"}, values: [][]driver.Value{{"PostgreSQL 18"}}}, nil
+		ver := c.state.serverVersion
+		if ver == "" {
+			ver = "PostgreSQL 18"
+		}
+		return &schemaProbeRows{columns: []string{"version"}, values: [][]driver.Value{{ver}}}, nil
+	case strings.Contains(normalized, "pg_try_advisory_lock"):
+		return &schemaProbeRows{columns: []string{"ok"}, values: [][]driver.Value{{!c.state.advisoryLockBusy}}}, nil
+	case strings.Contains(normalized, "pg_advisory_unlock"):
+		return &schemaProbeRows{columns: []string{"ok"}, values: [][]driver.Value{{true}}}, nil
+	case strings.Contains(normalized, "from pg_extension") && strings.Contains(normalized, "pg_trgm"):
+		return &schemaProbeRows{columns: []string{"nspname"}, values: [][]driver.Value{{"public"}}}, nil
+	case strings.Contains(normalized, "from pg_index i"):
+		if len(args) >= 2 {
+			if name, ok := args[1].Value.(string); ok {
+				c.state.mu.Lock()
+				invalid := c.state.invalidIndexes[name]
+				exists := c.state.existingIndexes[name]
+				c.state.mu.Unlock()
+				if invalid {
+					return &schemaProbeRows{columns: []string{"indisvalid"}, values: [][]driver.Value{{false}}}, nil
+				}
+				if exists {
+					return &schemaProbeRows{columns: []string{"indisvalid"}, values: [][]driver.Value{{true}}}, nil
+				}
+			}
+		}
+		return &schemaProbeRows{columns: []string{"indisvalid"}}, nil
+	case strings.Contains(normalized, "has_schema_privilege"):
+		return &schemaProbeRows{columns: []string{"usable"}, values: [][]driver.Value{{true}}}, nil
+	case strings.Contains(normalized, "insert into insights default values"):
+		return &schemaProbeRows{columns: []string{"id"}, values: [][]driver.Value{{int64(1)}}}, nil
+	case strings.Contains(normalized, "deletion_cause = 'source_missing'"):
+		return &schemaProbeRows{
+			columns: []string{"exists"},
+			values:  [][]driver.Value{{c.state.hasLegacySourceMissing}},
+		}, nil
 	case strings.Contains(normalized, "information_schema.tables"):
 		name := ""
 		if len(args) > 0 {
@@ -192,6 +232,12 @@ func (c *schemaProbeConn) QueryContext(
 				name = v
 			}
 		}
+		if strings.HasPrefix(normalized, "select exists") {
+			return &schemaProbeRows{
+				columns: []string{"exists"},
+				values:  [][]driver.Value{{c.state.existingIndexes[name]}},
+			}, nil
+		}
 		if c.state.existingIndexes[name] {
 			return &schemaProbeRows{
 				columns: []string{"exists"},
@@ -203,6 +249,9 @@ func (c *schemaProbeConn) QueryContext(
 		c.state.mu.Lock()
 		c.state.informationQueries++
 		c.state.mu.Unlock()
+		if strings.Contains(normalized, "select table_name, column_name, data_type") {
+			return &schemaProbeRows{columns: []string{"table_name", "column_name", "data_type"}}, nil
+		}
 		if strings.Contains(normalized, "select exists") || strings.Contains(normalized, "data_type = 'bigint'") {
 			return &schemaProbeRows{
 				columns: []string{"exists"},
@@ -232,14 +281,6 @@ func (c *schemaProbeConn) QueryContext(
 		return &schemaProbeRows{
 			columns: []string{"max"},
 			values:  [][]driver.Value{{int64(c.state.maxDataVersion)}},
-		}, nil
-	case strings.Contains(normalized, "agentsview_json_integer"):
-		return &schemaProbeRows{
-			columns: []string{
-				"output", "web_search", "malformed",
-				"malformed_scoped_output", "malformed_scoped_web_search",
-			},
-			values: [][]driver.Value{{"42", "2", "7", "42", "2"}},
 		}, nil
 	case strings.Contains(normalized, "select id, first_message"):
 		return &schemaProbeRows{
@@ -272,6 +313,14 @@ func (c *schemaProbeConn) QueryContext(
 		return &schemaProbeRows{
 			columns: []string{"exists"},
 			values:  [][]driver.Value{{done}},
+		}, nil
+	case strings.Contains(normalized, "select exists") && strings.Contains(normalized, "usage_output_tokens is null"):
+		c.state.mu.Lock()
+		noUnfilled := c.state.noUnfilledUsageCounters
+		c.state.mu.Unlock()
+		return &schemaProbeRows{
+			columns: []string{"exists"},
+			values:  [][]driver.Value{{!noUnfilled}},
 		}, nil
 	case strings.Contains(normalized, "select exists"):
 		return &schemaProbeRows{
@@ -389,43 +438,8 @@ func TestEnsureSchemaBatchesColumnIntrospection(t *testing.T) {
 
 	require.NoError(t, EnsureSchema(t.Context(), db, "agentsview"))
 
-	assert.Equal(t, 2, state.informationQueryCount(),
+	assert.Equal(t, 3, state.informationQueryCount(),
 		"information_schema.columns queries")
-}
-
-func TestEnsureSchemaFallsBackWhenPLpgSQLUsageHelperIsUnsupported(
-	t *testing.T,
-) {
-	pg, state := newSchemaProbeDB(t, map[string][]string{
-		"sessions": {
-			"has_total_output_tokens",
-			"has_peak_context_tokens",
-		},
-		"messages": {
-			"has_context_tokens",
-			"has_output_tokens",
-		},
-	})
-	state.syncMetadataKeys = map[string]bool{
-		tokenCoverageRepairMetadataKey:        true,
-		sourceCurationBackfillMetadataKey:     true,
-		projectIdentityRemoteScrubMetadataKey: true,
-	}
-	state.execErrors = []schemaProbeQueryError{{
-		contains: "language plpgsql",
-		err:      &pgconn.PgError{Code: "0A000", Message: `unimplemented: PL/pgSQL exception blocks`},
-	}}
-
-	require.NoError(t, EnsureSchema(t.Context(), pg, "agentsview"))
-
-	executed := strings.ToLower(state.executedSQL())
-	primary := strings.Index(executed, "language plpgsql")
-	fallback := strings.Index(executed, "language sql")
-	require.NotEqual(t, -1, primary, "must feature-probe PL/pgSQL helper")
-	require.NotEqual(t, -1, fallback, "must install SQL fallback")
-	assert.Less(t, primary, fallback, "fallback must follow failed probe")
-	assert.Contains(t, executed, "json_valid(raw_value)")
-	assert.Contains(t, state.queriedSQL(), "agentsview_json_integer")
 }
 
 func TestEnsureSchemaMigratesSessionDeletionCause(t *testing.T) {
@@ -585,9 +599,9 @@ func TestEnsureSchemaChecksDataVersionBeforeDDL(t *testing.T) {
 		"EnsureSchema must not mutate PG before data-version refusal")
 }
 
-func TestSyncEnsureSchemaSkipsLegacyDDLWhenSchemaCompatible(t *testing.T) {
-	pg, state := newSchemaProbeDB(t, nil)
+func setPushSchemaProbeCurrent(state *schemaProbeState) {
 	state.existingTables = map[string]bool{
+		"retained_commit_links":                           true,
 		"commit_links":                                    true,
 		"model_pricing":                                   true,
 		"model_pricing_bands":                             true,
@@ -606,14 +620,21 @@ func TestSyncEnsureSchemaSkipsLegacyDDLWhenSchemaCompatible(t *testing.T) {
 		"friction_patterns":                               true,
 		"friction_issue_links":                            true,
 		"friction_filing_state":                           true,
+		"diagnostic_events":                               true,
 	}
 	state.existingIndexes = map[string]bool{
 		"idx_cursor_usage_events_dedup":   true,
 		"idx_tool_result_events_terminal": true,
+		"idx_sessions_id_tail":            true,
 		"idx_sessions_data_version":       true,
 		"idx_sessions_parentless_workers": true,
 		"idx_sessions_source_missing":     true,
 	}
+}
+
+func TestSyncEnsureSchemaSkipsLegacyDDLWhenSchemaCompatible(t *testing.T) {
+	pg, state := newSchemaProbeDB(t, nil)
+	setPushSchemaProbeCurrent(state)
 	syncer := &Sync{pg: pg, schema: "agentsview"}
 
 	require.NoError(t, syncer.EnsureSchema(t.Context()))
@@ -638,6 +659,7 @@ func TestSyncEnsureSchemaSkipsLegacyDDLWhenSchemaCompatible(t *testing.T) {
 func TestEnsureSchemaScrubsProjectIdentityGitRemoteCredentials(t *testing.T) {
 	pg, state := newSchemaProbeDB(t, nil)
 	state.existingTables = map[string]bool{
+		"retained_commit_links":                           true,
 		"commit_links":                                    true,
 		"model_pricing":                                   true,
 		"model_pricing_bands":                             true,
@@ -656,6 +678,7 @@ func TestEnsureSchemaScrubsProjectIdentityGitRemoteCredentials(t *testing.T) {
 		"friction_patterns":                               true,
 		"friction_issue_links":                            true,
 		"friction_filing_state":                           true,
+		"diagnostic_events":                               true,
 	}
 	state.existingIndexes = map[string]bool{
 		"idx_cursor_usage_events_dedup":   true,
@@ -700,17 +723,19 @@ func TestCheckSchemaCompatRequiresMachineLabelMetadata(t *testing.T) {
 	assert.Contains(t, err.Error(), "sync_metadata table missing required columns")
 }
 
-func TestCheckSchemaCompatRequiresUsageJSONHelper(t *testing.T) {
+// Usage reads take message counters only from the stored columns, so a schema
+// no current push has upgraded must fail the read check.
+func TestCheckSchemaCompatRequiresMessageUsageCounters(t *testing.T) {
 	pg, state := newSchemaProbeDB(t, nil)
-	state.queryErrors = []schemaProbeQueryError{{
-		contains: "agentsview_json_integer",
-		err:      &pgconn.PgError{Code: "42883", Message: `function agentsview_json_integer does not exist`},
+	state.execErrors = []schemaProbeQueryError{{
+		contains: "usage_web_search_requests",
+		err:      &pgconn.PgError{Code: "42703", Message: `column "usage_web_search_requests" does not exist`},
 	}}
 
 	err := CheckSchemaCompat(t.Context(), pg)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "usage JSON helper missing or incompatible")
+	assert.Contains(t, err.Error(), "messages table missing required columns")
 }
 
 func TestCheckSchemaCompatRequiresCurationBaselineColumns(t *testing.T) {
@@ -726,17 +751,18 @@ func TestCheckSchemaCompatRequiresCurationBaselineColumns(t *testing.T) {
 	assert.Contains(t, err.Error(), "sessions table missing curation columns")
 }
 
-func TestCheckSchemaCompatRequiresDeletionCause(t *testing.T) {
-	pg, state := newSchemaProbeDB(t, nil)
-	state.execErrors = []schemaProbeQueryError{{
-		contains: "deletion_cause",
-		err:      &pgconn.PgError{Code: "42703", Message: `column "deletion_cause" does not exist`},
-	}}
-
-	err := CheckSchemaCompat(t.Context(), pg)
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "sessions table missing required columns")
+func TestCheckSchemaCompatRequiresSessionColumns(t *testing.T) {
+	for _, column := range []string{"deletion_cause", "external_parent_session_id"} {
+		t.Run(column, func(t *testing.T) {
+			pg, state := newSchemaProbeDB(t, nil)
+			state.execErrors = []schemaProbeQueryError{{
+				contains: column,
+				err:      &pgconn.PgError{Code: "42703", Message: `column "` + column + `" does not exist`},
+			}}
+			err := CheckSchemaCompat(t.Context(), pg)
+			require.ErrorContains(t, err, column)
+		})
+	}
 }
 
 func TestCheckSchemaCompatRequiresParserParentSessionID(t *testing.T) {
@@ -960,6 +986,7 @@ func TestSyncEnsureSchemaRunsDDLWhenPushMetadataMissing(t *testing.T) {
 		"model_pricing":       true,
 		"cursor_usage_events": true,
 	}
+	state.existingTables["retained_commit_links"] = true
 	state.existingIndexes = map[string]bool{
 		"idx_cursor_usage_events_dedup":   true,
 		"idx_tool_result_events_terminal": true,
@@ -980,32 +1007,33 @@ func TestSyncEnsureSchemaRunsDDLWhenPushMetadataMissing(t *testing.T) {
 }
 
 func TestSyncEnsureSchemaRunsDDLWhenPushTableMissing(t *testing.T) {
-	pg, state := newSchemaProbeDB(t, map[string][]string{
-		"sessions": {
-			"has_total_output_tokens",
-			"has_peak_context_tokens",
-		},
-		"messages": {
-			"has_context_tokens",
-			"has_output_tokens",
-		},
-	})
-	// Read-compatible, and cursor_usage_events present, but model_pricing
-	// absent: the read probe passes yet a push would fail on model_pricing,
-	// so the fast path must fall back to EnsureSchema.
-	state.existingTables = map[string]bool{
-		"commit_links":        true,
-		"cursor_usage_events": true,
+	for _, missing := range []string{"model_pricing", "retained_commit_links"} {
+		t.Run(missing, func(t *testing.T) {
+			pg, state := newSchemaProbeDB(t, map[string][]string{
+				"sessions": {
+					"has_total_output_tokens",
+					"has_peak_context_tokens",
+				},
+				"messages": {
+					"has_context_tokens",
+					"has_output_tokens",
+				},
+			})
+			setPushSchemaProbeCurrent(state)
+			require.True(t, pushSchemaCurrent(t.Context(), pg))
+			delete(state.existingTables, missing)
+			require.False(t, pushSchemaCurrent(t.Context(), pg))
+			syncer := &Sync{pg: pg, schema: "agentsview"}
+
+			require.NoError(t, syncer.EnsureSchema(t.Context()))
+
+			assert.Positive(t, state.execCount(),
+				"missing push-written table must fall back to migration DDL")
+			assert.Contains(t, strings.ToLower(state.executedSQL()),
+				"create table",
+				"fallback must create missing push tables")
+		})
 	}
-	syncer := &Sync{pg: pg, schema: "agentsview"}
-
-	require.NoError(t, syncer.EnsureSchema(t.Context()))
-
-	assert.Positive(t, state.execCount(),
-		"missing push-written table must fall back to migration DDL")
-	assert.Contains(t, strings.ToLower(state.executedSQL()),
-		"create table",
-		"fallback must create missing push tables")
 }
 
 func TestSyncEnsureSchemaRunsDDLWhenMappingTableMissing(t *testing.T) {
@@ -1024,6 +1052,7 @@ func TestSyncEnsureSchemaRunsDDLWhenMappingTableMissing(t *testing.T) {
 	// fast path must fall back to EnsureSchema so mapping publication has
 	// a table to write into.
 	state.existingTables = map[string]bool{
+		"retained_commit_links":                     true,
 		"commit_links":                              true,
 		"model_pricing":                             true,
 		"model_pricing_bands":                       true,
@@ -1069,6 +1098,7 @@ func TestSyncEnsureSchemaRunsDDLWhenDedupIndexMissing(t *testing.T) {
 		"genai_pricing":       true,
 		"cursor_usage_events": true,
 	}
+	state.existingTables["retained_commit_links"] = true
 	syncer := &Sync{pg: pg, schema: "agentsview"}
 
 	require.NoError(t, syncer.EnsureSchema(t.Context()))
@@ -1199,14 +1229,16 @@ func TestEnsureSchemaGroupsMissingColumnMigrationsByTable(t *testing.T) {
 
 	require.NoError(t, EnsureSchema(t.Context(), db, "agentsview"))
 
-	// Seven tables have missing columns (sessions: termination_status;
+	// Ten tables have missing columns (commit_links: origin;
+	// retained_commit_links: origin; source_worktree_project_mappings:
+	// pattern; sessions: termination_status;
 	// messages: source_parent_uuid, is_sidechain, is_compact_boundary,
 	// thinking_text; usage_events: provider_id; cursor_usage_events: agent;
 	// source_project_identity_observations: repository/worktree/checkout/remote
 	// context; excluded_sessions: include_codex_pages; tool_calls: the tool
 	// observation columns). Per-table batching means one ALTER each.
 	// Already-present raw job columns are probed without issuing a redundant ALTER.
-	assert.Equal(t, 7, state.alterTableExecCount(), "ALTER TABLE execs")
+	assert.Equal(t, 10, state.alterTableExecCount(), "ALTER TABLE execs")
 	assert.Contains(t, state.alterTableSQL(), "ADD COLUMN IF NOT EXISTS observed_outcome TEXT, ADD COLUMN IF NOT EXISTS observed_repeat TEXT, ADD COLUMN IF NOT EXISTS sequence_ending TEXT")
 }
 
@@ -1228,4 +1260,10 @@ func TestServeSchemaErrorAsksForARebuildWhenColumnsAreMissing(t *testing.T) {
 		&pgconn.PgError{Code: "42703", Message: `column "credits" does not exist`})
 
 	assert.Contains(t, serveSchemaError(missing, "agentsview").Error(), "Drop and recreate the PG schema")
+}
+
+func TestCheckSchemaCompatRequiresImageText(t *testing.T) {
+	pg, state := newSchemaProbeDB(t, nil)
+	state.execErrors = []schemaProbeQueryError{{contains: "from image_text", err: &pgconn.PgError{Code: "42P01", Message: "relation image_text does not exist"}}}
+	require.ErrorContains(t, CheckSchemaCompat(t.Context(), pg), "image_text table missing required columns")
 }

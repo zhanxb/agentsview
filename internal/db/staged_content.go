@@ -337,6 +337,9 @@ func (db *DB) commitStagedDerivedStateAndCheckpoint(
 		return err
 	}
 
+	if err := carryRepositoryTouches(tx, sessionID, msgs); err != nil {
+		return err
+	}
 	if err := reconcileConversationMessagesTx(tx, sessionID, msgs, true, false); err != nil {
 		return err
 	}
@@ -344,6 +347,11 @@ func (db *DB) commitStagedDerivedStateAndCheckpoint(
 	// message/tool row and the transcript revision. Metadata, detector rules,
 	// and prior failed post-processing may still have changed; refresh every
 	// derived projection in one transaction with the checkpoint.
+	if !db.usageOnlyStorage() {
+		if err := refreshSessionPromptPRLinksTx(ctx, tx, sessionID); err != nil {
+			return err
+		}
+	}
 	if err := resetIncrementalMarkerTx(tx, sessionID); err != nil {
 		return err
 	}
@@ -370,7 +378,7 @@ func (db *DB) commitStagedDerivedStateAndCheckpoint(
 		b := *blobs
 		c.SessionID = sessionID
 		b.SessionID = sessionID
-		if err := upsertParserCheckpointTx(tx, c, b); err != nil {
+		if err := db.upsertParserCheckpointTx(ctx, tx, c, b); err != nil {
 			return err
 		}
 	}
@@ -406,7 +414,9 @@ func (db *DB) replaceSessionContentStaged(
 			_, err := db.WriteSessionBatchAtomic(ctx, []SessionBatchWrite{projected})
 			return err
 		}
-		return db.ReplaceSessionContent(ctx, sessionID, msgs, update, findings)
+		return db.ReplaceSessionContentWithCheckpoint(
+			ctx, sessionID, msgs, update, findings, cp, blobs,
+		)
 	}
 
 	db.mu.Lock()
@@ -459,7 +469,22 @@ func (db *DB) replaceSessionContentStaged(
 	}
 	var pendingRecallRevocations recallEvidenceRevocationEvents
 
-	if err := reconcileConversationMessagesTx(tx, sessionID, msgs, true, false); err != nil {
+	if err := carryRepositoryTouches(tx, sessionID, msgs); err != nil {
+		return err
+	}
+	// The floor compares message rows only; loading tool content would undo
+	// the bounded memory staging exists for.
+	var stored []Message
+	active, err := conversationExportActiveTx(tx)
+	if err != nil {
+		return err
+	}
+	if hadStoredContent && active {
+		if stored, err = sessionMessageRowsTx(ctx, tx, sessionID); err != nil {
+			return err
+		}
+	}
+	if err := reconcileRewrittenConversationTx(tx, sessionID, stored, msgs, false); err != nil {
 		return err
 	}
 	if err := replaceSessionMessagesTxStaged(
@@ -510,6 +535,14 @@ func (db *DB) replaceSessionContentStaged(
 	if err := bumpTranscriptRevisionTx(tx, sessionID); err != nil {
 		return err
 	}
+	if !db.usageOnlyStorage() {
+		if err := refreshSessionPromptPRLinksTx(ctx, tx, sessionID); err != nil {
+			return err
+		}
+	}
+	if err := refreshImageTextOccurrencesTx(tx, sessionID); err != nil {
+		return err
+	}
 	if err := reconcileRecallEvidenceForSessionTx(
 		ctx, tx, sessionID, &pendingRecallRevocations,
 	); err != nil {
@@ -556,7 +589,7 @@ func (db *DB) replaceSessionContentStaged(
 		// parser-native id or collide with a local session sharing it.
 		c.SessionID = sessionID
 		b.SessionID = sessionID
-		if err := upsertParserCheckpointTx(tx, c, b); err != nil {
+		if err := db.upsertParserCheckpointTx(ctx, tx, c, b); err != nil {
 			return err
 		}
 	}
@@ -653,7 +686,8 @@ func replaceSessionMessagesTxStaged(
 				SkillName:         m.ToolCalls[callIdx].SkillName,
 				SubagentSessionID: m.ToolCalls[callIdx].SubagentSessionID,
 				FilePath:          m.ToolCalls[callIdx].FilePath,
-				CallIndex:         callIdx,
+				CallIndex:         repositoryTouchCallIndex(callIdx, m.ToolCalls[callIdx]),
+				RepositoryTouches: m.ToolCalls[callIdx].RepositoryTouches, usageTouchCandidate: m.ToolCalls[callIdx].usageTouchCandidate, usageRebuildTouch: m.ToolCalls[callIdx].usageRebuildTouch,
 			}
 			occurrence := callOccurrences[tc.ToolUseID]
 			callOccurrences[tc.ToolUseID] = occurrence + 1
@@ -764,7 +798,7 @@ func (db *DB) publishStagedSessionMetadataTx(ctx context.Context, tx *sql.Tx, wr
 		return err
 	}
 	queries := contextTransaction{ctx: ctx, tx: tx}
-	if err := writeSessionBatchMetadataTx(ctx, tx, queries, *write, result); err != nil {
+	if err := db.writeSessionBatchMetadataTx(ctx, tx, queries, *write, result); err != nil {
 		return err
 	}
 	if write.DataVersion > 0 {

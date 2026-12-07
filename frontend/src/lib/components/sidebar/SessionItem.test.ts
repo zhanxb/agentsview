@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from "vite-plus/test";
-import { flushSync, mount, unmount } from "svelte";
+import { afterEach, describe, expect, it, vi, onTestFinished } from "vite-plus/test";
+import { flushSync, mount, unmount, tick } from "svelte";
 import { createClassComponent } from "svelte/legacy";
 import SessionItem from "./SessionItem.svelte";
 import { sessions } from "../../stores/sessions.svelte.js";
+import { starred } from "../../stores/starred.svelte.js";
+import { ui } from "../../stores/ui.svelte.js";
+import { formatTimestamp } from "../../utils/format.js";
+import { registerShortcuts } from "../../utils/keyboard.js";
 
 let component: ReturnType<typeof mount> | undefined;
 
@@ -11,6 +15,7 @@ afterEach(() => {
   if (component) unmount(component);
   component = undefined;
   document.body.innerHTML = "";
+  ui.alwaysShowYear = false;
   sessions.machineLabels = {};
   sessions.details.clear();
 });
@@ -55,6 +60,23 @@ describe("SessionItem identity", () => {
     flushSync();
   }
 
+  it.each([false, true])(
+    "updates the date and keeps the full hover time in compact=%s",
+    (compact) => {
+      const ended = "2024-06-01T12:00:00Z";
+      mountSession({ ended_at: ended }, { compact });
+      const time = () => document.querySelector<HTMLElement>(".session-time")!;
+      expect(time().title).toBe(formatTimestamp(ended, true));
+      expect(time().textContent).not.toContain("2024");
+      ui.alwaysShowYear = true;
+      flushSync();
+      expect(time().textContent).toContain("2024");
+      ui.alwaysShowYear = false;
+      flushSync();
+      expect(time().textContent).not.toContain("2024");
+    },
+  );
+
   it("updates a mounted row when its title arrives", () => {
     mountSession({ first_message: null, is_index_only: true });
     const row = document.querySelector(".session-item");
@@ -68,7 +90,7 @@ describe("SessionItem identity", () => {
     expect(document.querySelector(".session-name")?.textContent).toBe("Loaded title");
   });
 
-  it("renders the session label and entrypoint badge", () => {
+  it("renders the session label and puts the entrypoint in the agent tooltip", () => {
     sessions.machineLabels = { "installation-a": "Workstation A" };
     mountSession({
       id: "custom-label",
@@ -80,14 +102,238 @@ describe("SessionItem identity", () => {
 
     const agentTag = document.querySelector<HTMLElement>(".agent-tag");
     expect(agentTag?.textContent).toBe("Claude Triage");
-    expect(agentTag?.title).toBe("Claude Triage");
-    expect(document.querySelector(".entrypoint-tag")?.textContent).toBe("sdk-cli");
+    expect(agentTag?.title).toBe("Claude Triage · sdk-cli");
+    // The entrypoint is detail: it no longer takes room on the row.
+    expect(document.querySelector(".entrypoint-tag")).toBeNull();
     expect(document.querySelector<HTMLElement>(".session-name")?.title).toBe(
       "A session with a long title",
     );
     expect(document.querySelector<HTMLElement>(".session-project")?.title).toBe("project");
-    expect(document.querySelector<HTMLElement>(".entrypoint-tag")?.title).toBe("sdk-cli");
     expect(document.querySelector(".machine-tag")?.textContent).toBe("Workstation A");
+  });
+
+  it("explains the message count on hover", () => {
+    mountSession({ id: "count", user_message_count: 1200 });
+    const count = document.querySelector<HTMLElement>(".session-count");
+    expect(count?.textContent).toBe("1.2K");
+    expect(count?.title).toBe("1.2K user messages");
+  });
+
+  it("removes the star while the title is being renamed", () => {
+    mountSession({ id: "rename-star" });
+    expect(document.querySelector(".star-btn")).not.toBeNull();
+
+    document
+      .querySelector<HTMLElement>(".session-name")!
+      .dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    flushSync();
+
+    const input = document.querySelector<HTMLInputElement>(".rename-input");
+    expect(input).not.toBeNull();
+    expect(document.querySelector(".star-btn")).toBeNull();
+
+    input!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    flushSync();
+
+    expect(document.querySelector(".rename-input")).toBeNull();
+    expect(document.querySelector(".star-btn")).not.toBeNull();
+  });
+
+  it("focuses the rename input with its text selected", () => {
+    mountSession({ id: "rename-focus", display_name: "Current name" });
+
+    document
+      .querySelector<HTMLElement>(".session-name")!
+      .dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    flushSync();
+
+    const input = document.querySelector<HTMLInputElement>(".rename-input")!;
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe("Current name");
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe("Current name".length);
+  });
+
+  it("renames only on a double-click of the title, not the rest of the row", () => {
+    mountSession({ id: "rename-meta" });
+
+    document
+      .querySelector<HTMLElement>(".session-count")!
+      .dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    flushSync();
+
+    expect(document.querySelector(".rename-input")).toBeNull();
+  });
+
+  it("starts a focused rename from the context menu", () => {
+    mountSession({ id: "rename-menu", display_name: "Menu name" });
+
+    document
+      .querySelector<HTMLElement>(".session-info-link")!
+      .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    flushSync();
+    Array.from(document.querySelectorAll<HTMLButtonElement>(".context-menu-item"))
+      .find((button) => button.textContent?.trim() === "Rename")!
+      .click();
+    flushSync();
+
+    const input = document.querySelector<HTMLInputElement>(".rename-input")!;
+    expect(document.activeElement).toBe(input);
+    expect(document.querySelector(".context-menu")).toBeNull();
+  });
+
+  it("offers star and expand in the context menu as full-size equivalents", () => {
+    const onToggleExpand = vi.fn();
+    mountSession({ id: "menu-star" }, { continuationCount: 2, onToggleExpand });
+    const menuItem = (label: string) =>
+      Array.from(document.querySelectorAll<HTMLButtonElement>(".context-menu-item")).find(
+        (button) => button.textContent?.trim() === label,
+      );
+    const openMenu = () => {
+      document
+        .querySelector<HTMLElement>(".session-info-link")!
+        .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+      flushSync();
+    };
+
+    openMenu();
+    menuItem("Star session")!.click();
+    flushSync();
+    expect(starred.isStarred("menu-star")).toBe(true);
+    expect(document.querySelector(".context-menu")).toBeNull();
+
+    openMenu();
+    expect(menuItem("Unstar session")).toBeTruthy();
+    menuItem("Expand")!.click();
+    flushSync();
+    expect(onToggleExpand).toHaveBeenCalledOnce();
+    starred.toggle("menu-star");
+  });
+
+  it("keeps a context menu opened near the viewport corner fully on screen", () => {
+    vi.spyOn(window, "innerWidth", "get").mockReturnValue(800);
+    vi.spyOn(window, "innerHeight", "get").mockReturnValue(600);
+    const rect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.classList.contains("context-menu")
+        ? DOMRect.fromRect({ width: 150, height: 190 })
+        : rect.call(this);
+    });
+    mountSession({ id: "menu-edge" });
+
+    document.querySelector<HTMLElement>(".session-info-link")!.dispatchEvent(
+      new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        clientX: 780,
+        clientY: 565,
+      }),
+    );
+    flushSync();
+
+    const menu = document.querySelector<HTMLElement>(".context-menu")!;
+    expect(menu.style.left).toBe(`${800 - 4 - 150}px`);
+    expect(menu.style.top).toBe(`${600 - 4 - 190}px`);
+    vi.restoreAllMocks();
+  });
+
+  it("lets keyboard users open, navigate, and dismiss the context menu without closing the transcript", () => {
+    const prevActive = sessions.activeSessionId;
+    sessions.activeSessionId = "menu-kb";
+    const deselect = vi.spyOn(sessions, "deselectSession").mockImplementation(() => {});
+    const unregister = registerShortcuts({
+      navigateMessage: () => {},
+      navigateUserPrompt: () => {},
+    });
+    onTestFinished(() => {
+      unregister();
+      deselect.mockRestore();
+      sessions.activeSessionId = prevActive;
+    });
+
+    mountSession({ id: "menu-kb" }, { continuationCount: 2, onToggleExpand: vi.fn() });
+    const link = document.querySelector<HTMLAnchorElement>(".session-info-link")!;
+    link.focus();
+
+    // Keyboard-triggered contextmenu fires with (0, 0) coordinates.
+    link.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 0, clientY: 0 }),
+    );
+    flushSync();
+
+    const menu = document.querySelector<HTMLElement>('.context-menu[role="menu"]')!;
+    expect(menu).not.toBeNull();
+    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+    expect(items.length).toBeGreaterThanOrEqual(4);
+    expect(document.activeElement).toBe(items[0]);
+
+    menu.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    expect(document.activeElement).toBe(items[1]);
+
+    menu.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    expect(document.activeElement).toBe(items[items.length - 1]);
+
+    menu.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    expect(document.activeElement).toBe(items[0]);
+
+    const escape = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    });
+    menu.dispatchEvent(escape);
+    flushSync();
+    expect(escape.defaultPrevented).toBe(true);
+    expect(document.querySelector(".context-menu")).toBeNull();
+    expect(document.activeElement).toBe(link);
+    expect(deselect).not.toHaveBeenCalled();
+  });
+
+  it("lets keyboard users expand a continuation chain and reports its state", () => {
+    const onToggleExpand = vi.fn();
+    mountSession({}, { continuationCount: 3, onToggleExpand, expanded: false });
+    const toggle = document.querySelector<HTMLButtonElement>(".tree-toggle")!;
+
+    expect(toggle.tabIndex).toBe(0);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    toggle.focus();
+    toggle.click();
+    expect(onToggleExpand).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a rejected rename for retry", async () => {
+    const rename = vi
+      .spyOn(sessions, "renameSession")
+      .mockRejectedValueOnce(new Error("retry shortly"))
+      .mockResolvedValueOnce(undefined);
+    onTestFinished(() => rename.mockRestore());
+    mountSession();
+    document
+      .querySelector<HTMLElement>(".session-name")!
+      .dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await tick();
+    const input = document.querySelector<HTMLInputElement>(".rename-input")!;
+    input.value = "My new name";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await tick();
+    await tick();
+    expect(document.querySelector<HTMLInputElement>(".rename-input")?.value).toBe("My new name");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("retry shortly");
+    expect(rename).toHaveBeenCalledTimes(1);
+    document
+      .querySelector<HTMLInputElement>(".rename-input")!
+      .dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await tick();
+    await tick();
+    expect(rename).toHaveBeenLastCalledWith("session", "My new name");
+    expect(document.querySelector(".rename-input")).toBeNull();
+  });
+  it("uses the singular for one message", () => {
+    mountSession({ id: "count-one", user_message_count: 1 });
+    expect(document.querySelector<HTMLElement>(".session-count")?.title).toBe("1 user message");
   });
 
   it("uses the registry label when no override exists", () => {

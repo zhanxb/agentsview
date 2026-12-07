@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatCount } from "../../utils/format.js";
   import { analytics } from "../../stores/analytics.svelte.js";
   import PanelStatus from "./PanelStatus.svelte";
   import { router } from "../../stores/router.svelte.js";
@@ -66,6 +67,17 @@
   }
 </script>
 
+{#snippet bucketContent(bucket: DistributionBucket)}
+  <span class="bar-label">{bucket.label}</span>
+  <span class="bar-track" aria-hidden="true">
+    <span
+      class="bar-fill"
+      style="width: {barWidth(bucket)}"
+    ></span>
+  </span>
+  <span class="bar-count">{formatCount(bucket.count)}</span>
+{/snippet}
+
 <div class="shape-container">
   <div class="shape-header">
     <h3 class="chart-title">{m.analytics_session_shape_title()}</h3>
@@ -91,29 +103,26 @@
   {#if activeBuckets.length > 0}
     <div class="bar-chart">
       {#each activeBuckets as bucket}
-        <!-- svelte-ignore a11y_click_events_have_key_events -->
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div
-          class="bar-row"
-          class:clickable={activeView === "length" && bucket.count > 0}
-          onclick={() => handleBucketClick(bucket)}
-        >
-          <span class="bar-label">{bucket.label}</span>
-          <div class="bar-track">
-            <div
-              class="bar-fill"
-              style="width: {barWidth(bucket)}"
-            ></div>
+        {#if activeView === "length" && bucket.count > 0}
+          <button
+            type="button"
+            class="bar-row clickable"
+            onclick={() => handleBucketClick(bucket)}
+          >
+            {@render bucketContent(bucket)}
+          </button>
+        {:else}
+          <div class="bar-row">
+            {@render bucketContent(bucket)}
           </div>
-          <span class="bar-count">{bucket.count}</span>
-        </div>
+        {/if}
       {/each}
     </div>
     {#if analytics.sessionShape}
       <div class="shape-footer">
         {m.analytics_session_shape_session_count({
           count: analytics.sessionShape.count,
-          countLabel: analytics.sessionShape.count.toLocaleString(),
+          countLabel: formatCount(analytics.sessionShape.count),
         })}
       </div>
     {/if}
@@ -144,13 +153,16 @@
   .view-toggle {
     display: flex;
     gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
   }
 
   .toggle-btn {
     height: 22px;
     padding: 0 8px;
     border-radius: var(--radius-sm);
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 500;
     color: var(--text-muted);
     cursor: pointer;
@@ -162,9 +174,12 @@
     color: var(--text-secondary);
   }
 
+  /* Shared selected-segment idiom (app.css): raised pill, medium weight. */
   .toggle-btn.active {
-    background: var(--bg-inset);
+    background: var(--selected-strong-bg);
+    box-shadow: var(--selected-strong-edge);
     color: var(--text-primary);
+    font-weight: var(--selected-strong-weight);
   }
 
   .bar-chart {
@@ -175,6 +190,7 @@
 
   .bar-row {
     display: flex;
+    width: 100%;
     align-items: center;
     gap: 8px;
     padding: 2px 4px;
@@ -192,13 +208,14 @@
 
   .bar-label {
     width: 48px;
-    font-size: 10px;
+    font-size: 11px;
     color: var(--text-muted);
     text-align: right;
     flex-shrink: 0;
   }
 
   .bar-track {
+    display: block;
     flex: 1;
     height: 16px;
     background: var(--bg-inset);
@@ -207,6 +224,7 @@
   }
 
   .bar-fill {
+    display: block;
     height: 100%;
     background: var(--accent-blue, #3b82f6);
     border-radius: var(--radius-sm);
@@ -215,7 +233,7 @@
 
   .bar-count {
     width: 32px;
-    font-size: 10px;
+    font-size: 11px;
     color: var(--text-secondary);
     text-align: right;
     flex-shrink: 0;
@@ -223,7 +241,7 @@
 
   .shape-footer {
     margin-top: 8px;
-    font-size: 10px;
+    font-size: 11px;
     color: var(--text-muted);
     text-align: right;
   }

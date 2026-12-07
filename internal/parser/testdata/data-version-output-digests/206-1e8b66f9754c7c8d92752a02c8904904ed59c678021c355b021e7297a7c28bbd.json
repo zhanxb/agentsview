@@ -1,0 +1,11 @@
+{
+  "version": 206,
+  "digest": "1e8b66f9754c7c8d92752a02c8904904ed59c678021c355b021e7297a7c28bbd",
+  "providers": {
+    "codefree-o": {
+      "codefree.db#ses_f78ee770effebwbWXea2fzwUIu": "1ee643dc78f60d9b545b42b4881da700ad5b65266a0535898dae904951890239",
+      "codefree.db#ses_f78f34fafffeIugr4PB2oXkVD0": "425709694d321214d9a0993fa7f0da71bb68c98505d1b1a2019d9754967187b9",
+      "codefree.db#ses_f78f36bd6ffeTXo4UWv9dIETyI": "d2cb6a3d4b4461822689a8a3081869eddd57bd1c7a40237c030f1966ab9f3ecc"
+    }
+  }
+}

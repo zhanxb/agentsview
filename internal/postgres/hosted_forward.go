@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"fmt"
 	"io"
 
 	"go.kenn.io/agentsview/internal/db"
@@ -91,7 +92,19 @@ func (h *HostedStore) GetAnalyticsSignals(ctx context.Context, f db.AnalyticsFil
 }
 
 func (h *HostedStore) GetTrendsTerms(ctx context.Context, f db.AnalyticsFilter, terms []db.TrendTermInput, granularity string) (db.TrendsTermsResponse, error) {
-	return h.physical.GetTrendsTerms(ctx, f, terms, granularity)
+	version := func(ctx context.Context, _ string) string {
+		if h.readTx != nil {
+			return ""
+		}
+		r, err := h.revision(ctx)
+		if err != nil || r == (hostedRevision{}) {
+			return ""
+		}
+		return fmt.Sprintf("hosted|%d|%d|%d", r.Identity, r.Selection, r.Corpus)
+	}
+	return keptAnalyticsWith(ctx, h.physical, "trends|"+db.TrendsKeptVariant(terms, granularity), f, version, func(ctx context.Context, f db.AnalyticsFilter) (db.TrendsTermsResponse, error) {
+		return h.physical.loadTrendsTerms(ctx, f, terms, granularity)
+	})
 }
 
 func (h *HostedStore) GetDailyUsage(ctx context.Context, f db.UsageFilter) (db.DailyUsageResult, error) {
@@ -176,6 +189,10 @@ func (h *HostedStore) IngestEvalTrajectory(
 
 func (h *HostedStore) UpsertSession(ctx context.Context, s db.Session) error {
 	return h.physical.UpsertSession(ctx, s)
+}
+
+func (h *HostedStore) UpsertSessionWithMessages(ctx context.Context, s db.Session, msgs []db.Message) error {
+	return h.physical.UpsertSessionWithMessages(ctx, s, msgs)
 }
 
 func (h *HostedStore) ReplaceSessionMessages(ctx context.Context, sessionID string, msgs []db.Message) error {

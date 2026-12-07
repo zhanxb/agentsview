@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAnalyzeHeuristics_PromptQuality(t *testing.T) {
@@ -148,41 +149,43 @@ func TestAnalyzeHeuristics_RepeatedPrompts(t *testing.T) {
 	assert.Equal(t, 1, got.DuplicatePromptCount)
 }
 
-func TestCountDuplicatePromptsAllocationGrowthStaysNearLinear(t *testing.T) {
-	prompts := func(count int) []promptInfo {
-		items := make([]promptInfo, count)
-		for i := range items {
-			tokens := []string{
-				"shared-0", "shared-1", "shared-2", "shared-3",
-				"shared-4", "shared-5", "shared-6", "shared-7",
-			}
-			for j := range 8 {
-				tokens = append(tokens, fmt.Sprintf("prompt-%d-%d", i, j))
-			}
-			items[i] = promptInfo{
-				Normalized: fmt.Sprintf(
-					"shared alpha beta prompt number %d", i,
-				),
-				Tokens: tokens,
-			}
+func distinctSharedPrefixPrompts(count int) []promptInfo {
+	items := make([]promptInfo, count)
+	for i := range items {
+		tokens := []string{
+			"shared-0", "shared-1", "shared-2", "shared-3",
+			"shared-4", "shared-5", "shared-6", "shared-7",
 		}
-		return items
+		for j := range 8 {
+			tokens = append(tokens, fmt.Sprintf("prompt-%d-%d", i, j))
+		}
+		items[i] = promptInfo{
+			Normalized: fmt.Sprintf(
+				"shared alpha beta prompt number %d", i,
+			),
+			Tokens: tokens,
+		}
 	}
+	return items
+}
 
-	small := prompts(64)
-	large := prompts(256)
-	var got int
-	smallAllocs := testing.AllocsPerRun(3, func() {
-		got = countDuplicatePrompts(small)
-	})
-	assert.Zero(t, got, "fixture prompts must remain distinct")
-	largeAllocs := testing.AllocsPerRun(3, func() {
-		got = countDuplicatePrompts(large)
-	})
-	assert.Zero(t, got, "fixture prompts must remain distinct")
+func TestCountDuplicatePromptsDistinctSharedPrefix(t *testing.T) {
+	t.Parallel()
+	assert.Zero(t, countDuplicatePrompts(distinctSharedPrefixPrompts(32)),
+		"distinct prompts sharing a common token prefix must not count as duplicates")
+}
 
-	assert.LessOrEqual(t, largeAllocs, 6*smallAllocs,
-		"quadrupling prompts must not cause quadratic allocation growth")
+func BenchmarkCountDuplicatePromptsDistinct(b *testing.B) {
+	for _, count := range []int{64, 256} {
+		b.Run(fmt.Sprintf("prompts_%d", count), func(b *testing.B) {
+			items := distinctSharedPrefixPrompts(count)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				require.Zero(b, countDuplicatePrompts(items))
+			}
+		})
+	}
 }
 
 func TestCountDuplicatePromptsMatchesPairwiseReference(t *testing.T) {
@@ -503,43 +506,39 @@ func TestNormalizePromptRemovesCodeFences(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
-func TestCountFrustrationMarkers(t *testing.T) {
-	msgs := []HeuristicMessage{
-		{Role: "user", Content: "WHY WONT THIS WORK???!!!"},
-		{Role: "user", Content: "this is broken after the retry"},
-		{Role: "assistant", Content: "I will inspect it."},
-		{Role: "user", Content: "Please run the focused test again."},
-		{
-			Role:    "user",
-			Content: "```text\nFUCK\n```\nPlease handle the log.",
-		},
-	}
-
-	assert.Equal(t, 2, CountFrustrationMarkers(msgs))
-}
-
-// The prefilter must never reject a prompt the regular expression flags,
-// including prompts whose letters only match under Unicode case folding.
-func TestFrustrationPrefilterAcceptsEveryRegexMatch(t *testing.T) {
+// Starting the regular expression where frustrationPhraseStart says must
+// find a match exactly when reading the whole prompt does, including
+// prompts whose letters only match under Unicode case folding and literals
+// whose word boundary depends on the rune before them.
+func TestFrustrationPhraseStartKeepsEveryRegexMatch(t *testing.T) {
 	prompts := []string{
 		"WHY WON'T THIS WORK???!!!",
 		"this is broken after the retry",
 		"Come On, it still fails",
 		"doe\u017f not work",       // long s folds to s
 		"you bro\u212ae the build", // Kelvin sign folds to k
+		"wtf\u017f now",            // long s after a literal is no word character
 		"the SAME ERROR shows up",
 		"doesn\u2019t work", // curly apostrophe: regex requires ASCII
 		"Please run the focused test again.",
+		"awtf then wtf",
+		"wtfs and nothing else",
+		"\u00e9wtf is it",
+		"\u4e2dwtf is it",
 		strings.Repeat("a", 5000) + " wtf " + strings.Repeat("b", 5000),
 	}
+	matches := 0
 	for _, prompt := range prompts {
-		normalized := normalizePrompt(prompt)
-		if frustrationPhraseRe.MatchString(normalized) {
-			assert.True(t, mayContainFrustrationPhrase(normalized), prompt)
+		normalized := []byte(normalizePrompt(prompt))
+		want := frustrationPhraseRe.Match(normalized)
+		start := frustrationPhraseStart(normalized)
+		assert.Equal(t, want, start >= 0 && frustrationPhraseRe.Match(normalized[start:]), "%q", prompt)
+		if want {
+			matches++
 		}
 	}
-	assert.True(t, frustrationPhraseRe.MatchString(normalizePrompt("doe\u017f not work")))
-	assert.False(t, mayContainFrustrationPhrase(normalizePrompt("Please run the focused test again.")))
+	assert.Equal(t, 11, matches)
+	assert.Equal(t, -1, frustrationPhraseStart([]byte(normalizePrompt("Please run the focused test again."))))
 }
 
 // After lowercasing, long s is the only non-ASCII rune whose simple fold

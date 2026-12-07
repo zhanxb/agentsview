@@ -32,6 +32,7 @@ func (im Importer) ImportExtracted(
 	}
 	config.ArchiveContent = im.DB.ArchiveContent()
 	config.CompleteSourceMirror = im.completeSourceMirror
+	config.OriginMetadata = im.OriginMetadata
 
 	engine := syncpkg.NewEngine(ctx, im.DB, config)
 	defer engine.Close()
@@ -76,10 +77,20 @@ func requireCompleteProcessing(stats syncpkg.SyncStats) error {
 	if stats.ProcessingComplete() {
 		return nil
 	}
-	return fmt.Errorf(
+	return incompleteImportError{stats}
+}
+
+type incompleteImportError struct{ stats syncpkg.SyncStats }
+
+func (e incompleteImportError) Error() string {
+	return fmt.Sprintf(
 		"remote import processing incomplete: aborted=%t failed=%d deferred=%d",
-		stats.Aborted, stats.Failed, stats.Deferred,
+		e.stats.Aborted, e.stats.Failed, e.stats.Deferred,
 	)
+}
+
+func (incompleteImportError) FailureSummary() string {
+	return "remote import processing incomplete; some sessions were not imported"
 }
 
 // importLayout maps stable remote paths to one prepared source root. Keeping
@@ -219,7 +230,7 @@ func importEngineConfig(
 		AgentDirs:               layout.engineDirs,
 		ProviderMetadata:        layout.metadataDirs,
 		Machine:                 host,
-		IDPrefix:                rebuildIDPrefix(host),
+		IDPrefix:                HostIDPrefix(host),
 		PathRewriter:            layout.paths.pathRewriter(),
 		StoredPathResolver:      layout.paths.storedPathResolver(),
 		Ephemeral:               true,
@@ -230,7 +241,9 @@ func importEngineConfig(
 	}
 }
 
-func rebuildIDPrefix(host string) string { return host + "~" }
+// HostIDPrefix returns the session ID prefix used to namespace sessions
+// imported from host.
+func HostIDPrefix(host string) string { return host + "~" }
 
 func loadImportSkipCache(ctx context.Context,
 	database *db.DB,

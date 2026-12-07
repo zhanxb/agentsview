@@ -346,6 +346,7 @@ func runUsageStatuslineResult(ctx context.Context, cfg UsageStatuslineConfig) er
 		Offline:              cfg.Offline,
 		NoSync:               cfg.NoSync,
 		AutoStart:            true,
+		SkipInitialSync:      true,
 		ReadOnlyDaemon:       archiveQuerySkipReadOnlyDaemon,
 		DirectReadOnlyAction: "refresh usage directly",
 	})
@@ -448,7 +449,7 @@ func ensureFreshData(
 			DisabledAgents:     appCfg.DisabledAgents,
 			IncludeCwdPrefixes: appCfg.SyncIncludeCwdPrefixes,
 			ScanProtectedPaths: appCfg.ScanProtectedPaths,
-			Machine:            appCfg.InstallationID,
+			Machine:            appCfg.LocalSessionMachine(),
 			ArchiveContent:     appCfg.ArchiveContent,
 		})
 		defer engine.Close()
@@ -463,9 +464,9 @@ func ensureFreshData(
 	}
 
 	// A writable daemon owns ingestion even while starting or incompatible.
-	if IsLocalDaemonActive(appCfg.DataDir, appCfg.AuthToken) {
+	if IsLocalDaemonActive(ctx, appCfg.DataDir, appCfg.AuthToken) {
 		stale := true
-		if rt := FindWritableDaemonRuntime(appCfg.DataDir, appCfg.AuthToken); rt != nil {
+		if rt := FindWritableDaemonRuntime(ctx, appCfg.DataDir, appCfg.AuthToken); rt != nil {
 			api, err := apiclient.NewHTTPClient(transportFromRuntime(rt).URL, appCfg.AuthToken, &http.Client{Timeout: 30 * time.Second})
 			if err == nil {
 				ctx, archiveStale := apiclient.TrackArchiveFreshness(ctx, nil)
@@ -487,7 +488,7 @@ func ensureFreshData(
 		DisabledAgents:     appCfg.DisabledAgents,
 		IncludeCwdPrefixes: appCfg.SyncIncludeCwdPrefixes,
 		ScanProtectedPaths: appCfg.ScanProtectedPaths,
-		Machine:            appCfg.InstallationID,
+		Machine:            appCfg.LocalSessionMachine(),
 		ArchiveContent:     appCfg.ArchiveContent,
 	})
 	defer engine.Close()
@@ -542,9 +543,9 @@ func printSyncSummaryStderr(stats sync.SyncStats, t time.Time) {
 func seedPricing(
 	ctx context.Context,
 	database *db.DB,
-	runner remoteSyncExclusiveRunner,
+	engine *sync.Engine,
 ) {
-	err := runPricingExclusive(runner, func() error {
+	err := runPricingExclusive(ctx, engine, func() error {
 		return pricingrefresh.SeedFallbackContext(ctx, database)
 	})
 	if err != nil {
@@ -593,6 +594,9 @@ func fallbackPricingRates(
 	// when this read-only path cannot seed model_pricing rows.
 	rates := db.FallbackRateMap()
 	for model, rate := range custom {
+		if rate.PriceAs != "" {
+			continue
+		}
 		rates[model] = export.ModelRates{
 			InputPerMTok: money.Money{
 				Microdollars: rate.InputMicrodollarsPerMTok,

@@ -48,7 +48,8 @@ export function setupTelemetryReporting(): () => void {
               body: JSON.stringify(event),
               signal: controller.signal,
             });
-            return { status: response.status, data: await response.json().catch(() => undefined) };
+            const data: unknown = await response.json().catch(() => undefined);
+            return { status: response.status, data };
           } catch (error) {
             if (error instanceof ApiError) {
               return { status: error.status, data: undefined };
@@ -123,10 +124,10 @@ export function reportErrorShown(kind: ErrorKind): void {
 
 const syncFailureReasons = new Map<string, SyncFailureReason>([
   ["sync_running", "already_running"],
-  ["claude_ai_sync_running", "already_running"],
-  ["claude_ai_auth_required", "sign_in_required"],
-  ["claude_ai_chrome_host_required", "browser_extension"],
-  ["claude_ai_chrome_host_update_required", "browser_extension"],
+  ["chrome_sync_running", "already_running"],
+  ["browser_sync_auth_required", "sign_in_required"],
+  ["chrome_host_required", "browser_extension"],
+  ["chrome_host_update_required", "browser_extension"],
 ]);
 
 export function reportSyncFailed(error: unknown): void {

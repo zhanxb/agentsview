@@ -43,6 +43,8 @@ runs:
           desktop/package-lock.json
           frontend/package-lock.json
 
+    # Pin master, not stable: upstream regenerates the stable branch, which
+    # drops the locked commit from it and stops every job at setup.
     - uses: dtolnay/rust-toolchain@master
       id: rust-toolchain
       with:
@@ -76,7 +78,7 @@ runs:
         install: mingw-w64-x86_64-gcc
         path-type: inherit
 
-    - uses: kenn-io/kit/.github/actions/kit-retry@v0.48.3
+    - uses: kenn-io/kit/.github/actions/kit-retry@v0.62.0
 
     - name: Install Linux system dependencies
       if: runner.os == 'Linux'

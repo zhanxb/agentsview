@@ -13,9 +13,11 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"go.kenn.io/agentsview/internal/export"
+	"go.kenn.io/agentsview/internal/secrets"
 )
 
 const conversationRevisionKey = "conversation_publication_revision"
@@ -31,6 +33,11 @@ type ConversationExportOptions struct {
 	Checkpoint string
 	Cursor     string
 	Limit      int
+	// ToolSummaries adds a tool_summary change for each session whose tool
+	// calls changed.
+	ToolSummaries bool
+	// Repositories adds first-touch references to live tool summaries; requires ToolSummaries.
+	Repositories bool
 }
 
 // ConversationSession describes the session independently of optional usage summaries.
@@ -53,6 +60,9 @@ type ConversationChange struct {
 	Digest    string                  `json:"digest"`
 	TextBytes int64                   `json:"text_bytes"`
 	Project   export.ProjectReference `json:"project"`
+	// ToolSummary is set on a live tool_summary change whose calls are stored.
+	ToolSummary  *ConversationToolSummary  `json:"tool_summary,omitempty"`
+	Repositories []export.ProjectReference `json:"repositories,omitzero"`
 }
 
 type ConversationExportResult struct {
@@ -73,17 +83,24 @@ type ConversationMessageOptions struct {
 	Revision   string
 	Offset     int64
 	MaxBytes   int
+	// RevealSecrets returns the stored text unchanged. By default every
+	// secret-shaped span is masked as the UI masks it, and offsets index the
+	// masked text.
+	RevealSecrets bool
 }
 
 type ConversationMessage struct {
 	TextMode string `json:"text_mode,omitempty"`
 	ConversationChange
-	SchemaVersion int     `json:"schema_version"`
-	ArchiveID     string  `json:"archive_id"`
-	DatabaseID    string  `json:"database_id"`
-	Offset        int64   `json:"offset"`
-	NextOffset    int64   `json:"next_offset"`
-	Text          *string `json:"text"`
+	SchemaVersion int    `json:"schema_version"`
+	ArchiveID     string `json:"archive_id"`
+	DatabaseID    string `json:"database_id"`
+	Offset        int64  `json:"offset"`
+	NextOffset    int64  `json:"next_offset"`
+	// Redacted reports that secrets were masked, so the text and TextBytes
+	// differ from the stored message the Digest identifies.
+	Redacted bool    `json:"redacted,omitzero"`
+	Text     *string `json:"text"`
 }
 
 type conversationPosition struct {
@@ -93,6 +110,15 @@ type conversationPosition struct {
 	DatabaseID string `json:"database_id"`
 	After      int64  `json:"after,string"`
 	Through    int64  `json:"through,string"`
+	// Pruned is the tombstone floor when this position was issued.
+	Pruned int64 `json:"pruned,string,omitempty"`
+	// ToolAfter and ToolThrough are this walk's place in the tool journal,
+	// which has its own revisions. A position issued without tool summaries
+	// has neither, so the first walk that asks for them starts from the
+	// beginning of the journal.
+	ToolAfter    int64 `json:"tool_summary_after,string,omitzero"`
+	ToolThrough  int64 `json:"tool_summary_through,string,omitzero"`
+	Repositories bool  `json:"repositories,omitzero"`
 }
 
 const conversationChangeColumns = `session_id, message_id, CAST(revision AS TEXT), ordinal,
@@ -135,24 +161,12 @@ func (db *DB) ExportConversationChanges(ctx context.Context, opts ConversationEx
 		if err := json.Unmarshal(data, &position, json.RejectUnknownMembers(true)); err != nil {
 			return result, fmt.Errorf("%w: malformed conversation position", ErrInvalidCursor)
 		}
-		if position.TextMode != mode || position.Version != 1 || position.Kind != kind || position.DatabaseID == "" || position.After < 0 || position.Through < position.After || kind == "checkpoint" && position.After != position.Through {
+		if position.TextMode != mode || position.Version != 1 || position.Kind != kind || position.DatabaseID == "" || position.After < 0 || position.Through < position.After || kind == "checkpoint" && position.After != position.Through || kind == "cursor" && position.Repositories != opts.Repositories {
 			return result, fmt.Errorf("%w: invalid conversation position", ErrInvalidCursor)
 		}
 	}
-	// The first export pays for the projection instead of every sync write.
-	// Only writable handles (embedders and tests) build it here; the CLI reads
-	// read-only and builds through the writer owner on
-	// ErrConversationInitializationRequired.
-	if !db.readOnly {
-		var active bool
-		if err := db.getReader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM archive_metadata WHERE key=?)`, conversationExportInitializedKey).Scan(&active); err != nil {
-			return result, err
-		}
-		if !active {
-			if _, err := db.EnsureConversationExportInitialized(ctx); err != nil {
-				return result, err
-			}
-		}
+	if err := db.prepareConversationExport(ctx, mode); err != nil {
+		return result, err
 	}
 	tx, err := db.getReader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -167,11 +181,25 @@ func (db *DB) ExportConversationChanges(ctx context.Context, opts ConversationEx
 	if err != nil {
 		return result, err
 	}
+	// After the identity check: a cold archive gains the journal from the
+	// writable open that builds its index.
+	if opts.ToolSummaries {
+		if err := requireConversationToolSchema(ctx, tx); err != nil {
+			return result, err
+		}
+	}
 	var current int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM archive_metadata WHERE key = ?), 0)`, conversationRevisionKey).Scan(&current); err != nil {
 		return result, err
 	}
-	if position.DatabaseID != "" && (position.DatabaseID != result.DatabaseID || position.Through > current) {
+	pruned, err := archiveJournalRevision(ctx, tx, conversationPrunedRevisionKey, "conversation pruned")
+	if err != nil {
+		return result, err
+	}
+	// A position issued before the latest pruning that has not read through
+	// its floor may have missed deletions whose tombstones are gone.
+	if position.DatabaseID != "" && (position.DatabaseID != result.DatabaseID || position.Through > current ||
+		position.Pruned < pruned && position.After < pruned) {
 		return result, ErrConversationReconciliationRequired
 	}
 	if opts.Cursor == "" {
@@ -201,18 +229,54 @@ func (db *DB) ExportConversationChanges(ctx context.Context, opts ConversationEx
 	if more {
 		result.Changes = result.Changes[:opts.Limit]
 	}
-	if err := db.attachConversationMetadata(ctx, tx, result.ArchiveID, result.Changes, mode); err != nil {
-		return result, err
-	}
-	position.Version, position.DatabaseID, position.TextMode = 1, result.DatabaseID, mode
+	position.Version, position.DatabaseID, position.TextMode, position.Pruned = 1, result.DatabaseID, mode, pruned
 	if more {
-		position.Kind = "cursor"
 		position.After, err = strconv.ParseInt(result.Changes[len(result.Changes)-1].Revision, 10, 64)
 		if err != nil {
 			return result, err
 		}
 	} else {
-		position.Kind, position.After = "checkpoint", position.Through
+		position.After = position.Through
+	}
+	if opts.Repositories && !position.Repositories {
+		position.ToolAfter, position.ToolThrough = 0, 0
+	}
+	position.Repositories = opts.Repositories
+	if !opts.ToolSummaries {
+		position.ToolAfter, position.ToolThrough = 0, 0
+	} else {
+		// A walk that starts asking, or starts over, reads the journal through
+		// its current head.
+		if opts.Cursor == "" || position.ToolThrough == 0 {
+			position.ToolThrough, err = archiveJournalRevision(ctx, tx, conversationToolRevisionKey, "conversation tool")
+			if err != nil {
+				return result, err
+			}
+		}
+		// Summaries follow the walk's message and session changes.
+		if !more {
+			summaries, remaining, err := conversationToolChangesTx(ctx, tx, position.ToolAfter, position.ToolThrough, opts.Limit-len(result.Changes))
+			if err != nil {
+				return result, err
+			}
+			if len(summaries) > 0 {
+				position.ToolAfter, err = strconv.ParseInt(summaries[len(summaries)-1].Revision, 10, 64)
+				if err != nil {
+					return result, err
+				}
+			}
+			result.Changes, more = append(result.Changes, summaries...), remaining
+		}
+	}
+	if err := db.attachConversationMetadata(ctx, tx, result.ArchiveID, result.Changes, mode); err != nil {
+		return result, err
+	}
+	if err := attachConversationToolSummaries(ctx, tx, result.Changes, time.Now().UTC(), opts.Repositories); err != nil {
+		return result, err
+	}
+	position.Kind = "checkpoint"
+	if more {
+		position.Kind = "cursor"
 	}
 	data, err := json.Marshal(position)
 	if err != nil {
@@ -228,6 +292,29 @@ func (db *DB) ExportConversationChanges(ctx context.Context, opts ConversationEx
 		return result, err
 	}
 	return result, nil
+}
+
+// prepareConversationExport builds the index on demand and asks read-only
+// callers to initialize a pending visible projection through the writer owner.
+func (db *DB) prepareConversationExport(ctx context.Context, mode string) error {
+	if db.readOnly {
+		if mode != "visible" {
+			return nil
+		}
+		pending, err := conversationVisiblePending(ctx, db.getReader())
+		if err == nil && pending {
+			err = ErrConversationInitializationRequired
+		}
+		return err
+	}
+	if mode != "visible" {
+		active, err := db.ConversationExportActive(ctx)
+		if err != nil || active {
+			return err
+		}
+	}
+	_, err := db.EnsureConversationExportInitialized(ctx)
+	return err
 }
 
 func conversationArchiveIdentity(ctx context.Context, tx *sql.Tx) (string, string, error) {
@@ -275,6 +362,11 @@ func (db *DB) GetConversationMessage(ctx context.Context, opts ConversationMessa
 	if opts.Offset < 0 || opts.MaxBytes < utf8.UTFMax {
 		return result, errors.New("offset must be nonnegative and max bytes must be at least 4")
 	}
+	if mode == "visible" {
+		if err := db.prepareConversationExport(ctx, mode); err != nil {
+			return result, err
+		}
+	}
 	tx, err := db.getReader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return result, err
@@ -292,14 +384,22 @@ func (db *DB) GetConversationMessage(ctx context.Context, opts ConversationMessa
 	}
 	result.SchemaVersion, result.Type = 1, "message"
 	err = scanConversationChange(tx.QueryRowContext(ctx, `SELECT `+conversationColumnsForMode(mode)+` FROM conversation_messages WHERE session_id = ? AND message_id = ?`, opts.SessionID, opts.MessageID), &result.ConversationChange)
+	if errors.Is(err, sql.ErrNoRows) {
+		// A revision at or below the pruned floor was listed, then removed and
+		// pruned; report it as superseded, as its tombstone would have.
+		pruned, perr := archiveJournalRevision(ctx, tx, conversationPrunedRevisionKey, "conversation pruned")
+		if perr != nil {
+			return result, perr
+		}
+		if revision, perr := strconv.ParseInt(opts.Revision, 10, 64); perr == nil && revision > 0 && revision <= pruned {
+			return ConversationMessage{}, ErrConversationRevisionChanged
+		}
+	}
 	if err != nil {
 		return result, err
 	}
 	if result.Deleted || result.Revision != opts.Revision {
 		return ConversationMessage{}, ErrConversationRevisionChanged
-	}
-	if opts.Offset > result.TextBytes {
-		return ConversationMessage{}, errors.New("offset exceeds message text length")
 	}
 	changes := []ConversationChange{result.ConversationChange}
 	if err := db.attachConversationMetadata(ctx, tx, result.ArchiveID, changes, mode); err != nil {
@@ -321,6 +421,18 @@ func (db *DB) GetConversationMessage(ctx context.Context, opts ConversationMessa
 		if sum := sha256.Sum256([]byte(text)); hex.EncodeToString(sum[:]) != result.Digest {
 			return ConversationMessage{}, ErrConversationRevisionChanged
 		}
+		if !opts.RevealSecrets {
+			// Mask the whole message before chunking so a secret that spans
+			// a chunk boundary is still recognized and every chunk indexes
+			// the same masked text.
+			if masked := secrets.Redact(text); masked != text {
+				text, result.Redacted = masked, true
+				result.TextBytes = int64(len(text))
+			}
+		}
+		if opts.Offset > result.TextBytes {
+			return ConversationMessage{}, errors.New("offset exceeds message text length")
+		}
 		chunk := text[opts.Offset : opts.Offset+min(int64(len(text))-opts.Offset, int64(opts.MaxBytes))]
 		if len(chunk) > 0 && !utf8.RuneStart(chunk[0]) {
 			return ConversationMessage{}, errors.New("offset is not a UTF-8 boundary")
@@ -330,6 +442,8 @@ func (db *DB) GetConversationMessage(ctx context.Context, opts ConversationMessa
 		}
 		// Clone so a small chunk does not pin the whole message in memory.
 		result.Text, result.NextOffset = new(strings.Clone(chunk)), opts.Offset+int64(len(chunk))
+	} else if opts.Offset > result.TextBytes {
+		return ConversationMessage{}, errors.New("offset exceeds message text length")
 	}
 	if err := tx.Commit(); err != nil {
 		return ConversationMessage{}, err
@@ -387,6 +501,7 @@ type conversationRow struct {
 	ConversationChange
 	sourceID         string
 	body             *string
+	hasStoredBody    bool
 	visibleDigest    string
 	visibleTextBytes int64
 	visibleGap       string
@@ -395,7 +510,7 @@ type conversationRow struct {
 // conversationRowsFromTx returns the live projection rows at or after
 // fromOrdinal.
 func conversationRowsFromTx(tx transactionQueries, sessionID string, fromOrdinal int) ([]conversationRow, error) {
-	rows, err := tx.Query(`SELECT `+conversationChangeColumns+`, source_id,visible_digest,visible_text_bytes,visible_gap FROM conversation_messages WHERE session_id = ? AND removed = 0 AND ordinal >= ? ORDER BY ordinal`, sessionID, fromOrdinal)
+	rows, err := tx.Query(`SELECT `+conversationChangeColumns+`, source_id,visible_digest,visible_text_bytes,visible_gap,body IS NOT NULL FROM conversation_messages WHERE session_id = ? AND removed = 0 AND ordinal >= ? ORDER BY ordinal`, sessionID, fromOrdinal)
 	if err != nil {
 		return nil, err
 	}
@@ -403,7 +518,7 @@ func conversationRowsFromTx(tx transactionQueries, sessionID string, fromOrdinal
 	var result []conversationRow
 	for rows.Next() {
 		var row conversationRow
-		if err := rows.Scan(&row.SessionID, &row.MessageID, &row.Revision, &row.Ordinal, &row.Role, &row.Timestamp, &row.Deleted, &row.Gap, &row.Digest, &row.TextBytes, &row.sourceID, &row.visibleDigest, &row.visibleTextBytes, &row.visibleGap); err != nil {
+		if err := rows.Scan(&row.SessionID, &row.MessageID, &row.Revision, &row.Ordinal, &row.Role, &row.Timestamp, &row.Deleted, &row.Gap, &row.Digest, &row.TextBytes, &row.sourceID, &row.visibleDigest, &row.visibleTextBytes, &row.visibleGap, &row.hasStoredBody); err != nil {
 			return nil, err
 		}
 		result = append(result, row)
@@ -450,6 +565,11 @@ func reconcileConversationMessagesTx(tx transactionQueries, sessionID string, ms
 // of only the rows at or after fromOrdinal; rows below it are kept as
 // stored. The whole-session reconciler is the same call with no lower bound.
 func reconcileConversationRangeTx(tx transactionQueries, sessionID string, msgs []Message, replace, usageOnly bool, fromOrdinal int) error {
+	if replace {
+		if err := fillPendingConversationUsageKeysTx(tx, sessionID, fromOrdinal); err != nil {
+			return err
+		}
+	}
 	if replace && usageOnly {
 		// Usage storage omits messages and text, so its projection cannot prove
 		// deletion or changed identity. Preserve existing IDs as policy gaps;
@@ -481,12 +601,12 @@ func reconcileConversationRangeTx(tx transactionQueries, sessionID string, msgs 
 // projectConversationMessagesTx writes the message rows of an active archive
 // at or after fromOrdinal.
 func projectConversationMessagesTx(tx transactionQueries, sessionID string, msgs []Message, replace, usageOnly bool, fromOrdinal int) error {
-	var incoming []conversationRow
+	incoming := make([]conversationRow, 0)
 	counts := map[string]int{}
 	for _, msg := range msgs {
 		msg.SessionID = sessionID
 		row, ok := conversationRowFromMessage(msg)
-		if !ok {
+		if !ok || usageOnly && isUsageReplyBoundary(msg) {
 			continue
 		}
 		incoming = append(incoming, row)
@@ -502,9 +622,39 @@ func projectConversationMessagesTx(tx transactionQueries, sessionID string, msgs
 			return err
 		}
 	}
-	equal := replace && len(old) == len(incoming)
-	for i := range incoming {
-		if equal && !conversationRowsEqual(old[i], incoming[i]) {
+	// A gained source ID proves identity only if no live row or tombstone
+	// already owns it.
+	matches := func(previous, row conversationRow) (bool, error) {
+		if conversationRowsEqual(previous, row) {
+			return true, nil
+		}
+		if !conversationRowGainsSourceID(previous, row, counts) {
+			return false, nil
+		}
+		var held bool
+		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM conversation_messages WHERE session_id=? AND source_id=?)`,
+			sessionID, row.sourceID).Scan(&held)
+		return !held, err
+	}
+	oldByOrdinal := make(map[int]conversationRow, len(old))
+	oldSourceCounts := map[string]int{}
+	for _, row := range old {
+		oldByOrdinal[row.Ordinal] = row
+		if row.sourceID != "" {
+			oldSourceCounts[row.sourceID]++
+		}
+	}
+	// An unchanged prefix proves a pure append and avoids native-ID lookups.
+	equal := replace && len(old) <= len(incoming)
+	for i := range old {
+		if !equal {
+			break
+		}
+		same, err := matches(old[i], incoming[i])
+		if err != nil {
+			return err
+		}
+		if !same || len(old) < len(incoming) && old[i].sourceID != "" && counts[old[i].sourceID] != oldSourceCounts[old[i].sourceID] {
 			equal = false
 		}
 	}
@@ -518,13 +668,17 @@ func projectConversationMessagesTx(tx transactionQueries, sessionID string, msgs
 	retained := map[string]bool{}
 	for i := range incoming {
 		row := &incoming[i]
-		if equal {
-			row.MessageID = old[i].MessageID
-			// Identity gaps survive an unchanged projection; policy gaps must
-			// reflect this write even when stored text is still absent.
-			if old[i].Gap != "archive_content_excluded" {
-				row.Gap = old[i].Gap
+		previous, exists := oldByOrdinal[row.Ordinal]
+		keep := equal && i < len(old)
+		if !equal && exists && (row.sourceID == "" || previous.sourceID == "") {
+			var err error
+			keep, err = matches(previous, *row)
+			if err != nil {
+				return err
 			}
+		}
+		if keep {
+			keepConversationIdentity(row, previous)
 		} else if row.sourceID != "" && fresh {
 			// No stored rows to match, so only in-batch duplicates are ambiguous.
 			if counts[row.sourceID] > 1 {
@@ -552,8 +706,9 @@ func projectConversationMessagesTx(tx transactionQueries, sessionID string, msgs
 				row.MessageID = id
 			} else if count > 0 || counts[row.sourceID]+kept > 1 {
 				// A native ID can restore its sole tombstone, but a reused source
-				// ID cannot identify which occurrence survived a replacement.
-				if !replace {
+				// ID cannot identify which occurrence survived a replacement. A kept
+				// occurrence below the range is just as ambiguous.
+				if !replace || kept > 0 {
 					if _, err := tx.Exec(`UPDATE conversation_messages SET gap='identity_ambiguous' WHERE session_id=? AND source_id=? AND removed=0`, sessionID, row.sourceID); err != nil {
 						return err
 					}
@@ -561,7 +716,7 @@ func projectConversationMessagesTx(tx transactionQueries, sessionID string, msgs
 				row.Gap = "identity_ambiguous"
 			}
 		}
-		if row.MessageID == "" && row.body != nil && replace && len(old) > 0 && row.sourceID == "" {
+		if row.MessageID == "" && row.body != nil && replace && len(old) > 0 && row.sourceID == "" && !equal {
 			row.Gap = "identity_ambiguous"
 		}
 		if row.MessageID == "" {
@@ -583,7 +738,55 @@ func projectConversationMessagesTx(tx transactionQueries, sessionID string, msgs
 			}
 		}
 	}
-	return putConversationRowsTx(tx, incoming, fresh)
+	toWrite := incoming
+	if replace && len(old) > 0 && len(incoming) > 0 {
+		var sessionDeleted bool
+		if err := tx.QueryRow(`SELECT COALESCE((SELECT deleted_at IS NOT NULL FROM sessions WHERE id = ?), 0)`, sessionID).Scan(&sessionDeleted); err != nil {
+			return err
+		}
+		toWrite = make([]conversationRow, 0, len(incoming))
+		for _, row := range incoming {
+			previous, exists := oldByOrdinal[row.Ordinal]
+			if exists && previous.MessageID == row.MessageID &&
+				!previous.hasStoredBody &&
+				previous.Deleted == sessionDeleted &&
+				conversationRowsPersistedEqual(previous, row) {
+				continue
+			}
+			toWrite = append(toWrite, row)
+		}
+	}
+	return putConversationRowsTx(tx, toWrite, fresh)
+}
+
+func conversationRowsPersistedEqual(a, b conversationRow) bool {
+	return conversationRowsEqual(a, b) &&
+		a.TextBytes == b.TextBytes &&
+		a.Gap == b.Gap &&
+		a.visibleDigest == b.visibleDigest &&
+		a.visibleTextBytes == b.visibleTextBytes &&
+		a.visibleGap == b.visibleGap
+}
+
+// keepConversationIdentity retains identity gaps while refreshing policy gaps.
+func keepConversationIdentity(row *conversationRow, old conversationRow) {
+	row.MessageID = old.MessageID
+	gainedSourceID := old.Gap == "identity_unavailable" && row.sourceID != ""
+	if old.Gap != "archive_content_excluded" && !gainedSourceID {
+		row.Gap = old.Gap
+	}
+}
+
+// conversationRowGainsSourceID reports whether incoming is the stored row
+// with a native source ID it lacked before, unique within the projection.
+// Every other projected field must match, so the unchanged projection still
+// proves the identity.
+func conversationRowGainsSourceID(old, incoming conversationRow, counts map[string]int) bool {
+	if old.sourceID != "" || incoming.sourceID == "" || counts[incoming.sourceID] != 1 {
+		return false
+	}
+	old.sourceID = incoming.sourceID
+	return conversationRowsEqual(old, incoming)
 }
 
 func conversationRowsEqual(a, b conversationRow) bool {
@@ -603,8 +806,8 @@ func putConversationRowsTx(tx transactionQueries, rows []conversationRow, fresh 
 	}
 	var revision int64
 	if fresh {
-		if err := tx.QueryRow(`INSERT INTO archive_metadata(key,value) VALUES(?,CAST(? AS TEXT))
-		 ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+CAST(excluded.value AS INTEGER) AS TEXT) RETURNING CAST(value AS INTEGER)`, conversationRevisionKey, len(rows)).Scan(&revision); err != nil {
+		if err := tx.QueryRow(`INSERT INTO archive_metadata(key,value) VALUES(?,?)
+		 ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+CAST(excluded.value AS INTEGER) RETURNING CAST(value AS INTEGER)`, conversationRevisionKey, len(rows)).Scan(&revision); err != nil {
 			return err
 		}
 		revision -= int64(len(rows))
@@ -649,7 +852,7 @@ func putConversationSessionChangeTx(tx transactionQueries, sessionID, gap string
 	}
 	var revision int64
 	if err := tx.QueryRow(`INSERT INTO archive_metadata(key,value) VALUES(?,'1')
-	 ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) RETURNING CAST(value AS INTEGER)`, conversationRevisionKey).Scan(&revision); err != nil {
+	 ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1 RETURNING CAST(value AS INTEGER)`, conversationRevisionKey).Scan(&revision); err != nil {
 		return err
 	}
 	_, err := tx.Exec(`INSERT INTO conversation_session_changes(session_id,revision,gap,deleted) VALUES(?,?,?,?)

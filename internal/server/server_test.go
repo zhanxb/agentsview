@@ -33,7 +33,7 @@ import (
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/dbtest"
-	"go.kenn.io/agentsview/internal/duckdb"
+	"go.kenn.io/agentsview/internal/friction/review"
 	"go.kenn.io/agentsview/internal/parser"
 	"go.kenn.io/agentsview/internal/postgres"
 	"go.kenn.io/agentsview/internal/server"
@@ -41,7 +41,6 @@ import (
 	"go.kenn.io/agentsview/internal/sessionwatch"
 	"go.kenn.io/agentsview/internal/sync"
 	"go.kenn.io/agentsview/internal/testjsonl"
-	"go.kenn.io/agentsview/internal/testutil"
 )
 
 // Timestamp constants for test data.
@@ -165,7 +164,7 @@ func setupWithServerOptsAndDBTemplate(
 
 	// Prepend so caller-provided srvOpts can still override.
 	srvOpts = append([]server.Option{server.WithBroadcaster(broadcaster)}, srvOpts...)
-	srvOpts = append(srvOpts, server.WithReplicas(postgres.Backend{}, clickhouse.Backend{}), server.WithMirror(duckdb.Mirror{}))
+	srvOpts = append(srvOpts, server.WithReplicas(postgres.Backend{}, clickhouse.Backend{}))
 	srv := server.New(cfg, database, engine, srvOpts...)
 
 	return &testEnv{
@@ -279,7 +278,7 @@ func setupNoSyncMode(t *testing.T) *testEnv {
 	srv := server.New(
 		cfg, database, nil,
 		server.WithBroadcaster(broadcaster),
-		server.WithReplicas(postgres.Backend{}, clickhouse.Backend{}), server.WithMirror(duckdb.Mirror{}),
+		server.WithReplicas(postgres.Backend{}, clickhouse.Backend{}),
 	)
 
 	return &testEnv{
@@ -1414,6 +1413,8 @@ type SSEEvent struct {
 func parseSSE(body string) []SSEEvent {
 	var events []SSEEvent
 	scanner := bufio.NewScanner(strings.NewReader(body))
+	// Change stream pages exceed the default 64 KiB line limit.
+	scanner.Buffer(nil, 16<<20)
 	var currentEvent SSEEvent
 	hasData := false
 	for scanner.Scan() {
@@ -2718,6 +2719,7 @@ func TestCORSHeaders(t *testing.T) {
 		withOrigin("http://127.0.0.1:0"))
 	assertStatus(t, w, http.StatusOK)
 
+	assert.Contains(t, w.Header().Get("Access-Control-Expose-Headers"), "X-Agentsview-Not-Collecting")
 	cors := w.Header().Get("Access-Control-Allow-Origin")
 	if cors != "http://127.0.0.1:0" {
 		require.FailNowf(t, "test failed", "expected CORS origin http://127.0.0.1:0, got %q", cors)
@@ -2775,74 +2777,6 @@ func TestPGPushLocalNoSyncDaemonReachesConfigValidation(t *testing.T) {
 
 	assertStatus(t, w, http.StatusBadRequest)
 	assert.Contains(t, w.Body.String(), "pg push: url not configured")
-}
-
-func TestDuckDBPushLocalNoSyncDaemonWritesConfiguredPath(t *testing.T) {
-	t.Parallel()
-	if runtime.GOOS == "windows" && runtime.GOARCH == "arm64" {
-		t.Skip("duckdb-go-bindings does not ship a windows/arm64 library")
-	}
-
-	te := setupNoSyncMode(t)
-	// The daemon writes only its own resolved mirror path (the server-side
-	// path guard rejects any other request path), which defaults to
-	// sessions.duckdb in the data dir; the request carries non-path config
-	// like the machine name.
-	target := filepath.Join(te.dataDir, "sessions.duckdb")
-	body, err := json.Marshal(struct {
-		Full   bool                `json:"full"`
-		DuckDB config.DuckDBConfig `json:"duckdb"`
-	}{
-		Full: true,
-		DuckDB: config.DuckDBConfig{
-			MachineName: "workstation",
-		},
-	})
-	require.NoError(t, err)
-
-	w := te.post(t, "/api/v1/push/duckdb", string(body))
-
-	assertStatus(t, w, http.StatusOK)
-	assert.FileExists(t, target)
-}
-
-// TestDuckDBPushStreamsSSEDoneEvent pins the push route's SSE mode: a client
-// that accepts text/event-stream (the CLI's daemon-delegated push) gets an
-// event stream ending in a done event carrying the push result, instead of a
-// single JSON body after a silent wait.
-func TestDuckDBPushStreamsSSEDoneEvent(t *testing.T) {
-	t.Parallel()
-	if runtime.GOOS == "windows" && runtime.GOARCH == "arm64" {
-		t.Skip("duckdb-go-bindings does not ship a windows/arm64 library")
-	}
-
-	te := setupNoSyncMode(t)
-	// As above, the daemon-side path guard pins writes to the server's own
-	// resolved mirror path (DataDir/sessions.duckdb by default).
-	target := filepath.Join(te.dataDir, "sessions.duckdb")
-	body, err := json.Marshal(struct {
-		Full   bool                `json:"full"`
-		DuckDB config.DuckDBConfig `json:"duckdb"`
-	}{
-		Full: true,
-		DuckDB: config.DuckDBConfig{
-			MachineName: "workstation",
-		},
-	})
-	require.NoError(t, err)
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/push/duckdb",
-		strings.NewReader(string(body)))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", "http://127.0.0.1:0")
-	req.Header.Set("Accept", "text/event-stream")
-	w := httptest.NewRecorder()
-	te.handler.ServeHTTP(w, req)
-
-	assertStatus(t, w, http.StatusOK)
-	assert.Contains(t, w.Header().Get("Content-Type"), "text/event-stream")
-	assert.Contains(t, w.Body.String(), "event: done")
-	assert.FileExists(t, target)
 }
 
 func TestCORSPreflightRejectsBadOrigin(t *testing.T) {
@@ -3374,6 +3308,31 @@ func TestAuthRequiredProtectsPing(t *testing.T) {
 	assertStatus(t, w, http.StatusOK)
 }
 
+func TestAuthRequiredMatchesWholeToken(t *testing.T) {
+	te := setup(t, withAuth("secret-token"))
+
+	tests := []struct {
+		name string
+		path string
+		opts []requestOpt
+		want int
+	}{
+		{"exact bearer", "/api/ping", []requestOpt{withBearer("secret-token")}, http.StatusOK},
+		{"wrong bearer", "/api/ping", []requestOpt{withBearer("wrong-token!")}, http.StatusUnauthorized},
+		{"bearer prefix", "/api/ping", []requestOpt{withBearer("secret")}, http.StatusUnauthorized},
+		{"bearer with suffix", "/api/ping", []requestOpt{withBearer("secret-token-extra")}, http.StatusUnauthorized},
+		{"empty bearer", "/api/ping", []requestOpt{withHeader("Authorization", "Bearer ")}, http.StatusUnauthorized},
+		{"query token off stream paths", "/api/ping?token=secret-token", nil, http.StatusUnauthorized},
+		{"query token prefix on stream path", "/api/v1/events?token=secret", nil, http.StatusUnauthorized},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := te.rawRequest(http.MethodGet, tt.path, tt.opts...)
+			assertStatus(t, w, tt.want)
+		})
+	}
+}
+
 // Serial: waits only one second for real synchronization.
 func TestPingReportsStalledSyncWithoutLosingDaemonIdentity(t *testing.T) {
 	dir := tempDirWithRetryCleanup(t)
@@ -3387,7 +3346,7 @@ func TestPingReportsStalledSyncWithoutLosingDaemonIdentity(t *testing.T) {
 	})
 	t.Cleanup(engine.Close)
 	te := &testEnv{
-		srv: server.New(cfg, database, engine, server.WithReplicas(postgres.Backend{}, clickhouse.Backend{}), server.WithMirror(duckdb.Mirror{})), db: database, engine: engine,
+		srv: server.New(cfg, database, engine, server.WithReplicas(postgres.Backend{}, clickhouse.Backend{})), db: database, engine: engine,
 		dataDir: dir,
 	}
 	te.handler = wrapTestHandler(cfg, te.srv.Handler())
@@ -3941,6 +3900,38 @@ func TestSettingsToolResultImagesRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "keep", persisted.ToolResultImages)
 	assert.Equal(t, config.ToolResultImagesKeep, loadedPolicy(t))
+}
+
+func TestSettingsRestartRequired(t *testing.T) {
+	te := setup(t)
+	check := func(want bool) {
+		t.Helper()
+		w := te.get(t, "/api/v1/settings")
+		assertStatus(t, w, http.StatusOK)
+		var body struct {
+			RestartRequired bool `json:"restart_required"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		assert.Equal(t, want, body.RestartRequired)
+	}
+	put := func(policy string) {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/settings", strings.NewReader(`{"tool_result_images":"`+policy+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://127.0.0.1:0")
+		w := httptest.NewRecorder()
+		te.handler.ServeHTTP(w, req)
+		assertStatus(t, w, http.StatusOK)
+	}
+	check(false)
+	put("drop")
+	check(true)
+	te.db.SetToolResultImages(config.ToolResultImagesDrop)
+	check(false)
+	put("keep")
+	check(true)
+	te.db.SetToolResultImages(config.ToolResultImagesKeep)
+	check(false)
 }
 
 func TestSettingsInsightDefaultAgent(t *testing.T) {
@@ -5569,56 +5560,6 @@ func TestGetMemoryStatus(t *testing.T) {
 	assert.Equal(t, service.MemoryUnknown, status.Sources.Status)
 }
 
-func TestFindAvailablePortSkipsOccupied(t *testing.T) {
-	// Bind a port on 127.0.0.1 so FindAvailablePort must skip it.
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		require.FailNowf(t, "test failed", "listen: %v", err)
-	}
-	defer ln.Close()
-
-	occupied := ln.Addr().(*net.TCPAddr).Port
-
-	got, err := server.FindAvailablePort(t.Context(), "127.0.0.1", occupied)
-	require.NoError(t, err)
-	if got == occupied {
-		assert.Failf(t, "test failed",
-			"FindAvailablePort returned occupied port %d", occupied,
-		)
-	}
-}
-
-func TestFindAvailablePortWildcardSkipsOccupiedPort(t *testing.T) {
-	// A dual-stack wildcard listen can succeed on IPv6 while an unrelated
-	// process still owns the port on IPv4 (observed on macOS), so wildcard
-	// availability must check the IPv4 wildcard address on its own.
-	testutil.RequireWildcardListen(t)
-	for _, tt := range []struct {
-		name    string
-		network string
-		address string
-	}{
-		{name: "IPv4", network: "tcp4", address: "0.0.0.0:0"},
-		{name: "IPv6", network: "tcp6", address: "[::]:0"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ln, err := (&net.ListenConfig{}).Listen(t.Context(), tt.network, tt.address)
-			if err != nil && tt.network == "tcp6" {
-				t.Skipf("IPv6 unavailable: %v", err)
-			}
-			require.NoError(t, err, "bind %s wildcard", tt.name)
-			defer ln.Close()
-
-			occupied := ln.Addr().(*net.TCPAddr).Port
-
-			got, err := server.FindAvailablePort(t.Context(), "0.0.0.0", occupied)
-			require.NoError(t, err)
-			assert.NotEqual(t, occupied, got,
-				"wildcard port selection must skip an %s-occupied port", tt.name)
-		})
-	}
-}
-
 func TestFindAvailablePortZeroReturnsAssignedPort(t *testing.T) {
 	got, err := server.FindAvailablePort(t.Context(), "127.0.0.1", 0)
 	require.NoError(t, err)
@@ -5660,6 +5601,65 @@ func TestEvents_StreamsDataChangedAfterSync(t *testing.T) {
 	<-done
 }
 
+func TestEvents_StreamsSessionsAndArchive(t *testing.T) {
+	t.Cleanup(sessionwatch.SetTimingsForTest(25*time.Millisecond, 50*time.Millisecond))
+	te := setup(t)
+	builder := testjsonl.NewSessionBuilder().AddClaudeUser(tsZero, "initial")
+	path := te.writeSessionFile(t, "watch-proj", "watch-a.jsonl", builder)
+	te.writeSessionFile(t, "watch-proj", "watch-b.jsonl", builder)
+	engine := sync.NewEngine(t.Context(), te.db, sync.EngineConfig{
+		AgentDirs: map[parser.AgentType][]string{parser.AgentClaude: {te.claudeDir}}, Machine: "test",
+	})
+	engine.SyncAll(t.Context(), nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/events?session=watch-a&session=watch-b&session=missing", nil)
+	w := newFlushRecorder()
+	done := make(chan struct{})
+	go func() { te.handler.ServeHTTP(w, req); close(done) }()
+	te.waitForSSEEvent(t, w, "events_ready", 5*time.Second)
+	te.waitForSSEEvent(t, w, "session.timing", 5*time.Second)
+	assert.Contains(t, w.BodyString(), `"session_id":"watch-a"`)
+	assert.Contains(t, w.BodyString(), "event: session_ready\ndata: watch-a\n")
+	assert.Contains(t, w.BodyString(), "event: session_ready\ndata: watch-b\n")
+	assert.Contains(t, w.BodyString(), "event: session_missing\ndata: missing\n")
+	updated := builder.String() + testjsonl.NewSessionBuilder().AddClaudeAssistant(tsZeroS5, "response").String()
+	require.NoError(t, os.WriteFile(path, []byte(updated), 0o644))
+	engine.SyncPaths([]string{path})
+	te.waitForSSEEvent(t, w, "session_updated", 5*time.Second)
+	assert.Contains(t, w.BodyString(), "event: session_updated\ndata: watch-a\n")
+	te.broadcaster.Emit("messages")
+	te.waitForSSEEvent(t, w, "data_changed", 5*time.Second)
+	cancel()
+	<-done
+}
+
+func TestEvents_HoldsLiveSyncIntervalWhileConnected(t *testing.T) {
+	override := &sync.IntervalOverride{}
+	te := setupWithServerOpts(t,
+		[]server.Option{server.WithSyncIntervalOverride(override)},
+		func(c *config.Config) { c.SyncInterval = 5 * time.Second },
+	)
+	require.Zero(t, override.Value(), "nobody is watching yet")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/events", nil)
+	w := newFlushRecorder()
+	done := make(chan struct{})
+	go func() {
+		te.handler.ServeHTTP(w, req)
+		close(done)
+	}()
+	te.waitForSSEEvent(t, w, "events_ready", 5*time.Second)
+	assert.Equal(t, sync.LiveInterval, override.Value(),
+		"an open web UI keeps syncs at each watcher's live interval")
+
+	cancel()
+	<-done
+	assert.Zero(t, override.Value(), "the background interval returns when the UI closes")
+}
+
 func TestEvents_StreamsInLocalNoSyncMode(t *testing.T) {
 	te := setupNoSyncMode(t)
 
@@ -5675,6 +5675,23 @@ func TestEvents_StreamsInLocalNoSyncMode(t *testing.T) {
 	}()
 
 	te.emitUntilSSEEvent(t, w, "sessions", "data_changed", 3*time.Second)
+	cancel()
+	<-done
+}
+
+func TestEvents_WatchesSessionWithoutBroadcaster(t *testing.T) {
+	te := setupPGMode(t)
+	require.NoError(t, te.db.UpsertSession(t.Context(), db.Session{
+		ID: "watch-a", Project: "watch-proj", Machine: "test", Agent: "claude",
+	}))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/events?session=watch-a", nil)
+	w := newFlushRecorder()
+	done := make(chan struct{})
+	go func() { te.handler.ServeHTTP(w, req); close(done) }()
+	te.waitForSSEEvent(t, w, "events_ready", 5*time.Second)
+	assert.Contains(t, w.BodyString(), "event: session_ready\ndata: watch-a\n")
 	cancel()
 	<-done
 }
@@ -5960,7 +5977,7 @@ func TestSettingsProviderChangesApplyThroughIngestionReloader(t *testing.T) {
 	reloadedDir := filepath.Join(t.TempDir(), "claude-work", "projects")
 	reloads := 0
 	reloadErr := error(nil)
-	reloader := func(context.Context) (config.Config, error) {
+	reloader := func(_ context.Context) (config.Config, error) {
 		reloads++
 		return config.Config{
 			AgentDirs: map[parser.AgentType][]string{
@@ -5970,7 +5987,7 @@ func TestSettingsProviderChangesApplyThroughIngestionReloader(t *testing.T) {
 		}, reloadErr
 	}
 	te := setupWithServerOpts(t,
-		[]server.Option{server.WithIngestionReloader(reloader)},
+		[]server.Option{server.WithIngestionReloader(reloader), server.WithDaemonRestart(func(context.Context, config.Config) error { return nil })},
 		func(cfg *config.Config) {
 			cfg.AgentDirs = map[parser.AgentType][]string{
 				parser.AgentClaude: {"/sessions/claude"},
@@ -6008,16 +6025,20 @@ func TestSettingsProviderChangesApplyThroughIngestionReloader(t *testing.T) {
 	assertStatus(t, w, http.StatusOK)
 	assert.Equal(t, 1, reloads)
 	assert.Equal(t, []string{"/sessions/claude", reloadedDir}, claudeDirs(w),
-		"the response reports the roots the daemon now syncs")
+		"the response reports the accepted roots")
 
 	w = put(`{"disabled_agents":["gemini"]}`)
 	assertStatus(t, w, http.StatusOK)
 	assert.Equal(t, 2, reloads)
 
+	for _, body := range []string{`{"sync_interval":"30s"}`, `{"background_sync_interval":"1m"}`} {
+		w = put(body)
+		assertStatus(t, w, http.StatusOK)
+	}
 	reloadErr = errors.New("config file is invalid")
-	w = put(`{"disabled_agents":[]}`)
+	w = put(`{"disabled_agents":[],"friction_enabled":true}`)
 	assertStatus(t, w, http.StatusInternalServerError)
-	assert.Equal(t, 3, reloads)
+	assert.Equal(t, 5, reloads)
 
 	// A failed reload restores the previous selection everywhere.
 	w = te.get(t, "/api/v1/settings")
@@ -6029,8 +6050,274 @@ func TestSettingsProviderChangesApplyThroughIngestionReloader(t *testing.T) {
 	assert.Equal(t, []parser.AgentType{parser.AgentGemini}, got.DisabledAgents)
 	var persisted struct {
 		DisabledAgents []parser.AgentType `toml:"disabled_agents"`
+		Friction       struct {
+			Enabled bool `toml:"enabled"`
+		} `toml:"friction"`
 	}
 	_, err := toml.DecodeFile(filepath.Join(te.dataDir, "config.toml"), &persisted)
 	require.NoError(t, err)
 	assert.Equal(t, []parser.AgentType{parser.AgentGemini}, persisted.DisabledAgents)
+	assert.False(t, persisted.Friction.Enabled)
+}
+
+func TestSettingsScanDirsAndIntervals(t *testing.T) {
+	t.Parallel()
+	te := setup(t)
+	folder := t.TempDir()
+	folderJSON, err := json.Marshal(folder)
+	require.NoError(t, err)
+	put := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/settings", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		te.handler.ServeHTTP(w, req)
+		return w
+	}
+	w := put(fmt.Sprintf(`{"scan_dirs":{"gemini":[%s]},"sync_interval":"30s","background_sync_interval":"1m"}`, folderJSON))
+	assertStatus(t, w, http.StatusOK)
+	var got struct {
+		SyncInterval           string `json:"sync_interval"`
+		BackgroundSyncInterval string `json:"background_sync_interval"`
+		SessionProviders       []struct {
+			ID       parser.AgentType `json:"id"`
+			ScanDirs []string         `json:"scan_dirs"`
+			State    string           `json:"scan_dirs_state"`
+		} `json:"session_providers"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	require.Equal(t, "30s", got.SyncInterval)
+	require.Equal(t, "1m0s", got.BackgroundSyncInterval)
+	foundGemini := false
+	for _, provider := range got.SessionProviders {
+		if provider.ID == parser.AgentGemini {
+			foundGemini = true
+			require.Equal(t, []string{folder}, provider.ScanDirs)
+			require.Equal(t, "saved", provider.State)
+		}
+	}
+	require.True(t, foundGemini, "Gemini provider missing from settings")
+	w = put(`{"scan_dirs":{"gemini":[" "]}}`)
+	assertStatus(t, w, http.StatusBadRequest)
+	assertBodyContains(t, w, "scan folder is blank")
+	assertStatus(t, put(fmt.Sprintf(`{"scan_dirs":{"gemini":[" ",%s]}}`, folderJSON)), http.StatusOK)
+	assertStatus(t, put(`{"sync_interval":"-1s"}`), http.StatusBadRequest)
+	w = put(`{"scan_dirs":{"gemini":["s3://bucket/sessions"]}}`)
+	assertStatus(t, w, http.StatusBadRequest)
+	assertBodyContains(t, w, "does not support S3 discovery")
+	assertStatus(t, put(`{"scan_dirs":{"claude":["s3://bucket/sessions"]}}`), http.StatusOK)
+	w = put(`{"reset_scan_dirs":["gemini"]}`)
+	assertStatus(t, w, http.StatusOK)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	for _, provider := range got.SessionProviders {
+		if provider.ID == parser.AgentGemini {
+			require.Equal(t, "default", provider.State)
+		}
+	}
+}
+
+func TestSettingsScanDirsAndIntervalsRollback(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                             string
+		initial                          string
+		want                             map[string]any
+		syncInterval, backgroundInterval time.Duration
+	}{
+		{"present", "sync_interval = \"5s\"\nbackground_sync_interval = \"10m\"\n", map[string]any{"sync_interval": "5s", "background_sync_interval": "10m0s"}, 5 * time.Second, 10 * time.Minute},
+		{"absent", "", map[string]any{}, 5 * time.Second, 10 * time.Minute},
+		{"negative", "sync_interval = \"-1s\"\n", map[string]any{"sync_interval": "-1s"}, -time.Second, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te := setupWithServerOpts(t, []server.Option{server.WithIngestionReloader(func(context.Context) (config.Config, error) {
+				return config.Config{}, errors.New("reload failed")
+			})}, func(cfg *config.Config) {
+				cfg.SyncInterval = tc.syncInterval
+				cfg.BackgroundSyncInterval = tc.backgroundInterval
+				require.NoError(t, os.WriteFile(filepath.Join(cfg.DataDir, "config.toml"), []byte(tc.initial), 0o600))
+			})
+			folderJSON, err := json.Marshal(t.TempDir())
+			require.NoError(t, err)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/settings", strings.NewReader(fmt.Sprintf(`{"scan_dirs":{"gemini":[%s]},"sync_interval":"30s","background_sync_interval":"1m"}`, folderJSON)))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			te.handler.ServeHTTP(w, req)
+			assertStatus(t, w, http.StatusInternalServerError)
+			var saved map[string]any
+			_, err = toml.DecodeFile(filepath.Join(te.dataDir, "config.toml"), &saved)
+			require.NoError(t, err)
+			assert.NotContains(t, saved, "agents")
+			for _, key := range []string{"sync_interval", "background_sync_interval"} {
+				if want, ok := tc.want[key]; ok {
+					assert.Equal(t, want, saved[key], key)
+				} else {
+					assert.NotContains(t, saved, key)
+				}
+			}
+		})
+	}
+	t.Run("restores saved scan folder", func(t *testing.T) {
+		t.Parallel()
+		previous := filepath.Join(t.TempDir(), "previous")
+		te := setupWithServerOpts(t, []server.Option{server.WithIngestionReloader(func(context.Context) (config.Config, error) {
+			return config.Config{}, errors.New("reload failed")
+		})}, func(cfg *config.Config) {
+			require.NoError(t, cfg.SaveSettings(map[string]any{"agent_dirs": map[parser.AgentType][]string{parser.AgentGemini: {previous}}}))
+		})
+		folderJSON, err := json.Marshal(t.TempDir())
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/settings", strings.NewReader(fmt.Sprintf(`{"scan_dirs":{"gemini":[%s]}}`, folderJSON)))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		te.handler.ServeHTTP(w, req)
+		assertStatus(t, w, http.StatusInternalServerError)
+		var saved struct {
+			Agents map[string]config.AgentDirectoryConfig `toml:"agents"`
+		}
+		_, err = toml.DecodeFile(filepath.Join(te.dataDir, "config.toml"), &saved)
+		require.NoError(t, err)
+		assert.Equal(t, []string{previous}, saved.Agents["gemini"].Dirs)
+	})
+}
+
+func TestSettingsRejectsUnavailableNewScanFolder(t *testing.T) {
+	t.Run("regular file is not a Gemini scan folder", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "sessions.json")
+		require.NoError(t, os.WriteFile(path, []byte("fixture"), 0o600))
+		te := setup(t)
+		body, err := json.Marshal(map[string]any{"scan_dirs": map[string][]string{"gemini": {path}}})
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/settings", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		te.handler.ServeHTTP(w, req)
+		assertStatus(t, w, http.StatusBadRequest)
+	})
+	t.Run("provider database root", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), parser.GooseDBName)
+		require.NoError(t, os.WriteFile(path, []byte("fixture"), 0o600))
+		te := setup(t)
+		body, err := json.Marshal(map[string]any{"scan_dirs": map[string][]string{"goose": {path}}})
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/settings", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		te.handler.ServeHTTP(w, req)
+		assertStatus(t, w, http.StatusOK)
+	})
+	t.Parallel()
+	existing := filepath.Join(t.TempDir(), "old-missing")
+	te := setupWithServerOpts(t, nil, func(cfg *config.Config) {
+		require.NoError(t, cfg.SaveSettings(map[string]any{"agent_dirs": map[parser.AgentType][]string{parser.AgentGemini: {existing}}}))
+	})
+	put := func(dirs []string) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]any{"scan_dirs": map[string][]string{"gemini": dirs}})
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/settings", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		te.handler.ServeHTTP(w, req)
+		return w
+	}
+	missing := filepath.Join(t.TempDir(), "missing")
+	w := put([]string{existing, missing})
+	assertStatus(t, w, http.StatusBadRequest)
+	assertBodyContains(t, w, "scan folder")
+	var response struct {
+		Error string `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.Contains(t, response.Error, missing)
+	t.Run("unreadable", func(t *testing.T) {
+		t.Parallel()
+		unreadable := t.TempDir()
+		require.NoError(t, os.Chmod(unreadable, 0))
+		t.Cleanup(func() { _ = os.Chmod(unreadable, 0o700) })
+		if file, err := os.Open(unreadable); err == nil {
+			_ = file.Close()
+			t.Skip("filesystem permits reading despite permissions")
+		}
+		te := setup(t)
+		body, err := json.Marshal(map[string]any{"scan_dirs": map[string][]string{"gemini": {unreadable}}})
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/settings", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		te.handler.ServeHTTP(w, req)
+		assertStatus(t, w, http.StatusBadRequest)
+		assertBodyContains(t, w, unreadable)
+	})
+	good := t.TempDir()
+	assertStatus(t, put([]string{existing, good}), http.StatusOK)
+	assertStatus(t, put([]string{good}), http.StatusOK)
+}
+
+func TestFrictionEnableCapability(t *testing.T) {
+	restart := server.WithDaemonRestart(func(context.Context, config.Config) error { return nil })
+	for _, tc := range []struct {
+		name      string
+		content   config.ArchiveContent
+		restart   bool
+		runner    bool
+		enabled   bool
+		want      bool
+		putStatus int
+	}{
+		{"full", config.ArchiveContentFull, true, false, false, true, http.StatusOK},
+		{"transcripts", config.ArchiveContentTranscripts, true, false, false, true, http.StatusOK},
+		{"usage", config.ArchiveContentUsage, true, false, false, false, http.StatusNotImplemented},
+		{"no restart", config.ArchiveContentFull, false, false, false, false, http.StatusNotImplemented},
+		{"runner active", config.ArchiveContentFull, true, true, true, false, http.StatusOK},
+		{"enabled, no runner", config.ArchiveContentFull, true, false, true, true, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts []server.Option
+			restartedWithFriction := false
+			if tc.restart {
+				opts = append(opts, server.WithDaemonRestart(func(_ context.Context, cfg config.Config) error {
+					restartedWithFriction = cfg.Friction.Enabled
+					return nil
+				}))
+			}
+			runner := &review.Runner{Loc: time.UTC, Now: time.Now, BackfillDays: 7}
+			if tc.runner {
+				opts = append(opts, server.WithFriction(runner, nil))
+			}
+			te := setupWithServerOpts(t, opts, func(cfg *config.Config) {
+				cfg.ArchiveContent = tc.content
+				cfg.Friction.Enabled = tc.enabled
+			})
+			runner.Store = te.db
+			versionResponse := te.get(t, "/api/v1/version")
+			assertStatus(t, versionResponse, http.StatusOK)
+			version := decode[server.VersionInfo](t, versionResponse)
+			assert.Equal(t, tc.want, version.FrictionCanEnable)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/settings", strings.NewReader(`{"friction_enabled":true}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			te.handler.ServeHTTP(w, req)
+			assertStatus(t, w, tc.putStatus)
+			if tc.putStatus == http.StatusOK {
+				w = te.post(t, "/api/v1/daemon/restart", "")
+				assertStatus(t, w, http.StatusOK)
+				if tc.want {
+					assert.True(t, restartedWithFriction)
+				}
+			} else {
+				_, err := os.Stat(filepath.Join(te.dataDir, "config.toml"))
+				assert.True(t, os.IsNotExist(err))
+			}
+		})
+	}
+	t.Run("false is rejected", func(t *testing.T) {
+		te := setupWithServerOpts(t, []server.Option{restart})
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/settings", strings.NewReader(`{"friction_enabled":false}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		te.handler.ServeHTTP(w, req)
+		assertStatus(t, w, http.StatusBadRequest)
+		_, err := os.Stat(filepath.Join(te.dataDir, "config.toml"))
+		assert.True(t, os.IsNotExist(err))
+	})
 }

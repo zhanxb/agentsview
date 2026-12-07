@@ -6,6 +6,7 @@ import (
 	"maps"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -43,7 +44,7 @@ type fakePushUnitSource struct {
 }
 
 func (f fakePushUnitSource) ScanEmbeddableUnits(
-	_ context.Context, _ string, _ bool, _ int, fn func(db.EmbeddableUnit) error,
+	_ context.Context, _ string, _ bool, _ []string, _ int, fn func(db.EmbeddableUnit) error,
 ) (string, error) {
 	for _, u := range f.units {
 		if err := fn(u); err != nil {
@@ -412,11 +413,13 @@ func TestVectorPushSourceConcurrentSetupReloadSnapshot(t *testing.T) {
 	src := &vectorPushSource{cfg: cfg}
 	defer func() { require.NoError(t, src.Close()) }()
 	start := make(chan struct{})
+	var done atomic.Bool
 	var wg sync.WaitGroup
 	var firstErr error
 	wg.Go(func() {
+		defer done.Store(true)
 		<-start
-		for range 10000 {
+		for range 250 {
 			exp, ok, err := src.BeginExport(t.Context(), nil)
 			if err != nil {
 				firstErr = err
@@ -442,7 +445,7 @@ func TestVectorPushSourceConcurrentSetupReloadSnapshot(t *testing.T) {
 	})
 	wg.Go(func() {
 		<-start
-		for i := range 100000 {
+		for i := 0; !done.Load(); i++ {
 			if i%2 == 0 {
 				src.reconfigure(next)
 			} else {

@@ -1,6 +1,8 @@
 package db
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,8 +15,84 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/agentsview/internal/assets"
 	"go.kenn.io/agentsview/internal/config"
 )
+
+func TestReadRetainedImageLimit(t *testing.T) {
+	t.Run("inline", func(t *testing.T) {
+		body := bytes.Repeat([]byte("x"), 1024*1024)
+		uri := "data:image/png;base64," + base64.StdEncoding.EncodeToString(body)
+		raw, err := json.Marshal(uri)
+		require.NoError(t, err)
+		content := fmt.Sprintf(`[{"type":"input_image","image_url":%s}]`, raw)
+		_, err = ReadRetainedImage(content, 0, "", 32)
+		require.ErrorContains(t, err, "exceeds 32 bytes")
+		require.ErrorIs(t, err, ErrImageTooLarge)
+		got, err := ReadRetainedImage(content, 0, "", int64(len(body)))
+		require.NoError(t, err)
+		require.Equal(t, body, got)
+		encoded := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("x"), 8<<20))
+		invalid := `[{"type":"input_image","image_url":"data:image/png;base64,` + encoded[:len(encoded)-4] + `%%%"},{"type":"input_image","image_url":"data:image/png;base64,AQID"}]`
+		got, err = ReadRetainedImage(invalid, 0, "", 32)
+		require.NoError(t, err)
+		require.Equal(t, []byte{1, 2, 3}, got)
+	})
+	t.Run("asset", func(t *testing.T) {
+		body := bytes.Repeat([]byte("x"), 1024*1024)
+		dir := t.TempDir()
+		ref, _, err := assets.Put(dir, "image/png", body)
+		require.NoError(t, err)
+		asset := fmt.Sprintf(`[{"type":"agentsview_image","version":1,"image_ref":%q,"media_type":"image/png","byte_size":%d}]`, ref, len(body))
+		_, err = ReadRetainedImage(asset, 0, dir, 32)
+		require.ErrorContains(t, err, "exceeds 32 bytes")
+		require.ErrorIs(t, err, ErrImageTooLarge)
+		smallRef, _, err := assets.Put(dir, "image/png", []byte("x"))
+		require.NoError(t, err)
+		corrupt := fmt.Sprintf(`[{"type":"agentsview_image","version":1,"image_ref":%q,"media_type":"image/png","byte_size":1}]`, smallRef)
+		require.NoError(t, os.Truncate(filepath.Join(dir, strings.TrimPrefix(smallRef, "asset://")), int64(len(body))))
+		_, err = ReadRetainedImage(corrupt, 0, dir, 32)
+		require.ErrorContains(t, err, "exceeds 32 bytes")
+		require.NotErrorIs(t, err, ErrImageTooLarge)
+	})
+	t.Run("oversized_buffer", func(t *testing.T) {
+		encoded := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("x"), 1024))
+		content := fmt.Sprintf(`[{"type":"input_image","image_url":"data:image/png;base64,%s"},{"type":"input_image","image_url":"data:image/png;base64,%%%%%%"},{"type":"input_image","image_url":"data:image/png;base64,AQID"}]`, encoded)
+		body, err := ReadRetainedImage(content, 1, "", 32)
+		require.NoError(t, err)
+		require.Equal(t, []byte{1, 2, 3}, body)
+		_, err = ReadRetainedImage(content, 0, "", 32)
+		require.ErrorContains(t, err, "exceeds 32 bytes")
+		require.ErrorIs(t, err, ErrImageTooLarge)
+	})
+}
+
+func BenchmarkReadRetainedImageOversized(b *testing.B) {
+	encoded := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("x"), 8<<20))
+	content := fmt.Sprintf(`[{"type":"input_image","image_url":"data:image/png;base64,%s"},{"type":"input_image","image_url":"data:image/png;base64,%%%%%%"},{"type":"input_image","image_url":"data:image/png;base64,AQID"}]`, encoded)
+	for _, tc := range []struct {
+		name    string
+		index   int
+		wantErr bool
+	}{
+		{name: "valid_after_oversized", index: 1},
+		{name: "reject_oversized", index: 0, wantErr: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				body, err := ReadRetainedImage(content, tc.index, "", 32)
+				if tc.wantErr {
+					require.ErrorIs(b, err, ErrImageTooLarge)
+				} else {
+					require.NoError(b, err)
+					require.Equal(b, []byte{1, 2, 3}, body)
+				}
+			}
+		})
+	}
+}
 
 func testInlineImageContent() string {
 	return `[{"type":"text","text":"before"},{"type":"input_image","image_url":"data:image/png;base64,AAEC"},{"type":"text","text":"after"}]`

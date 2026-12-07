@@ -7,12 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
-	"strconv"
 	"strings"
 
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/update"
+	"go.kenn.io/kit/consolewindow"
 )
 
 type UpdateConfig struct {
@@ -228,7 +227,7 @@ func restartDaemonAfterUpdate(ctx context.Context,
 	if err != nil {
 		return fmt.Errorf("finding current executable: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, exe, restartDaemonAfterUpdateArgs(cfg, stopResult)...)
+	cmd := consolewindow.CommandContext(ctx, exe, restartDaemonAfterUpdateArgs(cfg, stopResult)...)
 	cmd.Env = append(os.Environ(), "AGENTSVIEW_DATA_DIR="+cfg.DataDir)
 	if stopResult.Persistent {
 		cmd.Env = append(cmd.Env, updateRestartPersistentEnvVar+"=true")
@@ -249,11 +248,7 @@ func restartDaemonAfterUpdateArgs(
 	} else if shouldForceLoopbackUpdateRestartHost(cfg, stopResult) {
 		args = append(args, "--host", "127.0.0.1")
 	}
-	if stopResult.ExplicitPort != nil {
-		args = append(args, "--port", strconv.Itoa(*stopResult.ExplicitPort))
-	} else if stopResult.Port > 0 {
-		args = append(args, "--restart-port", strconv.Itoa(stopResult.Port))
-	}
+	args = append(args, serveHandoffPortArgs(stopResult.Port, stopResult.ExplicitPort)...)
 	if stopResult.RequireAuth ||
 		(!stopResult.RequireAuthKnown && cfg.RequireAuth) {
 		args = append(args, "--require-auth")

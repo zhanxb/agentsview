@@ -60,6 +60,7 @@ func (hs RemoteSync) forceFullParseAfterCacheRequested() bool {
 type PreparedCleanupError struct {
 	mu       sync.Mutex
 	cause    error
+	primary  error
 	prepared *PreparedRemote
 }
 
@@ -85,6 +86,7 @@ func (e *PreparedCleanupError) RetryCleanup() error {
 }
 
 func (hs RemoteSync) Run(ctx context.Context) (stats SyncStats, err error) {
+	defer func() { hs.recordOutcome(ctx, err) }()
 	prepare := hs.Prepare
 	if hs.runPrepare != nil {
 		prepare = hs.runPrepare
@@ -99,21 +101,37 @@ func (hs RemoteSync) Run(ctx context.Context) (stats SyncStats, err error) {
 			return SyncStats{}, prepareErr
 		}
 		return SyncStats{}, &PreparedCleanupError{
-			cause: errors.Join(prepareErr, cleanupErr), prepared: prepared,
+			cause: errors.Join(prepareErr, cleanupErr), primary: prepareErr, prepared: prepared,
 		}
 	}
 	defer func() {
 		if cleanupErr := prepared.Close(); cleanupErr != nil {
 			err = &PreparedCleanupError{
-				cause: errors.Join(err, cleanupErr), prepared: prepared,
+				cause: errors.Join(err, cleanupErr), primary: err, prepared: prepared,
 			}
 		}
 	}()
 	return prepared.ImportActive(ctx)
 }
 
+func (hs RemoteSync) recordOutcome(ctx context.Context, err error) {
+	if hs.DB == nil || hs.DB.ReadOnly() || ((errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled)) && len(cleanupRetriers(err)) == 0) {
+		return
+	}
+	summary := ""
+	if err != nil {
+		summary = FailureSummary(err)
+	}
+	// The pass can finish with a deadline; record its outcome after that deadline.
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if recordErr := hs.DB.RecordRemoteSyncOutcome(recordCtx, hs.Host, time.Now(), summary); recordErr != nil {
+		log.Printf("remote sync status for %s: %v", hs.Host, recordErr)
+	}
+}
+
 func (hs RemoteSync) importRoot(
-	ctx context.Context, targets TargetSet, root string,
+	ctx context.Context, targets TargetSet, root string, originMetadata syncpkg.OriginMetadataProvider,
 ) (SyncStats, error) {
 	stats, err := Importer{
 		Host:                    hs.Host,
@@ -123,6 +141,7 @@ func (hs RemoteSync) importRoot(
 		DB:                      hs.DB,
 		BlockedResultCategories: hs.BlockedResultCategories,
 		Progress:                hs.Progress,
+		OriginMetadata:          originMetadata,
 	}.ImportExtracted(ctx, targets, root)
 	stats.FullReason = hs.FullReason
 	if stats.FullReason == "" {
@@ -171,6 +190,7 @@ func (hs RemoteSync) downloadFilesIntoMirror(
 		extractLabel = "Extracting session archive from " + hs.Host
 	} else {
 		request.DeltaFiles = fetch
+		request.DeltaAppends = mirrorDeltaAppends(mirrorRoot, fetch)
 	}
 	downloadStarted := time.Now()
 	stream, err := hs.Source.Archive(ctx, request)
@@ -191,7 +211,11 @@ func (hs RemoteSync) downloadFilesIntoMirror(
 			)
 		}
 	}()
-	if err := RemoveMirrorFetchFiles(mirrorRoot, fetch); err != nil {
+	// A file offered for append keeps its mirror copy: an appended entry
+	// continues it, and a whole-file entry replaces it.
+	if err := RemoveMirrorFetchFiles(
+		mirrorRoot, filesWithoutAppends(fetch, request.DeltaAppends),
+	); err != nil {
 		return err
 	}
 	extractStarted := time.Now()
@@ -208,8 +232,23 @@ func (hs RemoteSync) downloadFilesIntoMirror(
 		extractErr = archive.extractSelected(
 			ctx, mirrorRoot, selected, hs.Progress, extractLabel,
 		)
-	} else {
+	} else if len(request.DeltaAppends) == 0 {
 		extractErr = archive.extract(ctx, mirrorRoot, hs.Progress, extractLabel)
+	} else {
+		// Only a request that offered appends needs the extracted names. Its
+		// archive holds at most the batch of files it asked for, so the set
+		// stays as small as the batch. A full archive never records names.
+		var extracted map[string]struct{}
+		extracted, extractErr = archive.extractRecording(
+			ctx, mirrorRoot, hs.Progress, extractLabel,
+		)
+		if extractErr == nil {
+			// A file that vanished remotely after the manifest has no entry.
+			// Drop its kept copy, as the up-front eviction does for the rest.
+			extractErr = RemoveMirrorFetchFiles(
+				mirrorRoot, omittedAppends(request.DeltaAppends, extracted),
+			)
+		}
 	}
 	hs.logArchiveTransfer(archive, downloadDuration, extractStarted)
 	if extractErr != nil {

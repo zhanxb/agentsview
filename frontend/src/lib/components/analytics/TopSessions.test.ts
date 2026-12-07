@@ -64,10 +64,11 @@ describe("TopSessions", () => {
     return mount(TopSessions, { target: document.body });
   }
 
+  // Rows are native buttons, so keyboard activation sends the same click.
   function clickRow() {
-    const row = document.querySelector(".session-row");
+    const row = document.querySelector<HTMLButtonElement>("button.session-row");
     expect(row).toBeTruthy();
-    row!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    row!.click();
   }
 
   it("sets filter and navigates when analytics includeOneShot is enabled", async () => {
@@ -191,7 +192,7 @@ describe("TopSessions", () => {
     const component = mount(TopSessions, { target: document.body });
     await tick();
 
-    expect(document.querySelector(".loading")).toBeNull();
+    expect(document.querySelector(".loading-state")).toBeNull();
     expect(document.querySelector(".session-label")?.textContent?.trim()).toBe(
       "Renamed sidebar title",
     );
@@ -213,7 +214,7 @@ describe("TopSessions", () => {
     expect(document.body.textContent).toContain("No sessions in range");
     analytics.errors.topSessions = "request failed";
     await tick();
-    expect(document.querySelector(".error")).not.toBeNull();
+    expect(document.querySelector(".load-error")).not.toBeNull();
     expect(document.body.textContent).toContain("No sessions in range");
     analytics.topSessions = null;
     await tick();
@@ -316,12 +317,12 @@ describe("TopSessions", () => {
       // the sessions in this fixture have no timestamps, so
       // age comparisons fail and they fall straight into the
       // unclean tier.
-      expect(document.querySelectorAll(".kit-status-dot--unclean").length).toBe(2);
+      expect(document.querySelectorAll(".session-row .kit-status-dot--unclean").length).toBe(2);
 
       // The clean and NULL sessions resolve to "quiet" — a
       // transparent dot is still rendered so the layout column
       // stays consistent.
-      expect(document.querySelectorAll(".kit-status-dot--quiet").length).toBe(2);
+      expect(document.querySelectorAll(".session-row .kit-status-dot--quiet").length).toBe(2);
 
       unmount(component);
     });
@@ -335,6 +336,8 @@ describe("TopSessions", () => {
       const pill = document.querySelector(".status-count-pill") as HTMLButtonElement | null;
       expect(pill).toBeTruthy();
       expect(pill!.textContent?.trim()).toBe("2 unclean");
+      // The pill leads with the rows' unclean dot as its legend.
+      expect(pill!.querySelector(".kit-status-dot--unclean")).toBeTruthy();
 
       pill!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       await tick();

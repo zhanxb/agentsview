@@ -2,9 +2,8 @@ package db
 
 import (
 	"fmt"
-	"slices"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -105,50 +104,87 @@ func TestVirtualContainerMemberFreshnessStreamingPlan(t *testing.T) {
 	}
 }
 
-func TestVirtualContainerMemberFreshnessGrowth(t *testing.T) {
-	if testing.Short() {
-		t.Skip("measures full container scans at two sizes")
+func TestVirtualContainerMemberFreshnessPagingUsesIndexSeek(t *testing.T) {
+	t.Parallel()
+	d := testDB(t)
+	const container = "/data/opencode.db"
+	const members = 65
+	_, err := d.getWriter().Exec(t.Context(), `
+		WITH RECURSIVE members(n) AS (
+			SELECT 1 UNION ALL SELECT n + 1 FROM members WHERE n < ?
+		)
+		INSERT INTO sessions (id, project, agent, file_path, file_mtime, data_version, file_hash)
+		SELECT printf('member-%05d', n), 'proj', 'opencode',
+			? || printf('#%05d', n), 100, 5, 'hash' FROM members`, members, container)
+	require.NoError(t, err)
+	_, err = d.getWriter().Exec(t.Context(), "ANALYZE")
+	require.NoError(t, err)
+
+	for _, op := range []string{">=", ">"} {
+		plan := strings.Join(explainQueryPlan(t, d,
+			fmt.Sprintf(virtualContainerMemberFreshnessQuery, op),
+			container+"#00016", container,
+		), "\n")
+		assert.Contains(t, plan, "SEARCH sessions USING", "op=%s plan=%s", op, plan)
+		assert.NotContains(t, plan, "SCAN sessions", "op=%s plan=%s", op, plan)
+		assert.NotContains(t, plan, "TEMP B-TREE", "op=%s plan=%s", op, plan)
 	}
-	var medians []time.Duration
-	for _, count := range []int{5000, 50000} {
-		d := testDB(t)
-		const container = "/data/opencode.db"
-		_, err := d.getWriter().Exec(t.Context(), `
-			WITH RECURSIVE members(n) AS (
-				SELECT 1 UNION ALL SELECT n + 1 FROM members WHERE n < ?
-			)
-			INSERT INTO sessions (id, project, agent, file_path, file_mtime, data_version, file_hash)
-			SELECT printf('member-%05d', n), 'proj', 'opencode',
-				? || printf('#%05d', n), 100, 5, 'hash' FROM members`, count, container)
+
+	after, total, pages := "", 0, 0
+	for {
+		page, done, err := d.ListVirtualContainerMemberFreshnessPage(t.Context(), container, "opencode:", after, 16)
 		require.NoError(t, err)
-		var elapsed []time.Duration
-		for pass := range 8 {
-			start := time.Now()
-			after, total := "", 0
-			for {
-				page, done, err := d.ListVirtualContainerMemberFreshnessPage(t.Context(), container, "opencode:", after, 256)
-				require.NoError(t, err)
-				total += len(page)
-				if done {
-					break
-				}
-				require.NotEmpty(t, page)
-				after = page[len(page)-1].Path
-			}
-			duration := time.Since(start)
-			require.Equal(t, count, total)
-			if pass > 0 {
-				elapsed = append(elapsed, duration)
-			}
+		require.NotEmpty(t, page)
+		pages++
+		total += len(page)
+		if done {
+			break
 		}
-		slices.Sort(elapsed)
-		medians = append(medians, elapsed[len(elapsed)/2])
+		after = page[len(page)-1].Path
 	}
-	ratio := float64(medians[1]) / float64(medians[0])
-	t.Logf("5000 members: %s; 50000 members: %s; growth ratio: %.2fx", medians[0], medians[1], ratio)
-	// Leave room for CI noise around linear growth while rejecting the
-	// roughly 100x growth of rescanning the remaining container on each page.
-	assert.LessOrEqual(t, ratio, 30.0, "10x membership must remain near linear")
+	assert.Equal(t, members, total)
+	assert.Equal(t, 5, pages)
+}
+
+func BenchmarkVirtualContainerMemberFreshnessPaging(b *testing.B) {
+	d := testDB(b)
+	const container = "/data/opencode.db"
+	const members = 50000
+	_, err := d.getWriter().Exec(b.Context(), `
+		WITH RECURSIVE members(n) AS (
+			SELECT 1 UNION ALL SELECT n + 1 FROM members WHERE n < ?
+		)
+		INSERT INTO sessions (id, project, agent, file_path, file_mtime, data_version, file_hash)
+		SELECT printf('member-%05d', n), 'proj', 'opencode',
+			? || printf('#%05d', n), 100, 5, 'hash' FROM members`, members, container)
+	require.NoError(b, err)
+
+	for _, tc := range []struct {
+		name  string
+		limit int
+	}{
+		{"paged_256", 256},
+		{"unpaged", members + 1},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				after, total := "", 0
+				for {
+					page, done, err := d.ListVirtualContainerMemberFreshnessPage(b.Context(), container, "opencode:", after, tc.limit)
+					require.NoError(b, err)
+					total += len(page)
+					if done {
+						break
+					}
+					require.NotEmpty(b, page)
+					after = page[len(page)-1].Path
+				}
+				require.Equal(b, members, total)
+			}
+		})
+	}
 }
 
 // TestListVirtualContainerMemberFreshnessPageMarksTrashedAndExcluded pins the

@@ -62,7 +62,21 @@ func requirePGKeptEqual(t *testing.T, want, got activity.CandidateArtifacts) {
 	assert.Equal(t, a, b)
 }
 
+func TestPGActivityReportKeptVersion1Journal(t *testing.T) {
+	t.Parallel()
+	local, syncer, store := newUsageJournalFixture(t)
+	pgKeptSession(t, local, "past", "project-a", "2026-06-14")
+	pgKeptPush(t, syncer, false)
+	_, err := syncer.pg.ExecContext(t.Context(), `UPDATE sync_metadata SET value='1' WHERE key='usage_change_journal_version'`)
+	require.NoError(t, err)
+	q, f := pgDayQuery(t, "2026-06-14", "UTC"), db.AnalyticsFilter{Timezone: "UTC"}
+	first := pgKeptBuild(t, store, f, q, true)
+	second := pgKeptBuild(t, store, f, q, false)
+	requirePGKeptEqual(t, first, second)
+}
+
 func TestPGActivityReportKeptChanges(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		timezone string
@@ -272,6 +286,7 @@ func TestPGActivityReportKeptChanges(t *testing.T) {
 }
 
 func TestPGActivityReportKeptPushDuringBuild(t *testing.T) {
+	t.Parallel()
 	local, syncer, store := newUsageJournalFixture(t)
 	pgKeptSession(t, local, "past", "project-a", "2026-06-14")
 	pgKeptPush(t, syncer, false)
@@ -294,6 +309,7 @@ func TestPGActivityReportKeptPushDuringBuild(t *testing.T) {
 }
 
 func TestPGActivityReportKeptBypasses(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"partial", "hosted", "missing journal", "unreadable journal", "active", "stale", "unclean", "clean, active"} {
 		t.Run(mode, func(t *testing.T) {
 			q, f := pgDayQuery(t, "2026-06-14", "UTC"), db.AnalyticsFilter{Timezone: "UTC"}
@@ -346,6 +362,7 @@ func TestPGActivityReportKeptBypasses(t *testing.T) {
 }
 
 func TestPGActivityReportKeptJournalRecreated(t *testing.T) {
+	t.Parallel()
 	local, syncer, store := newUsageJournalFixture(t)
 	pgKeptSession(t, local, "past", "project-a", "2026-06-14")
 	pgKeptPush(t, syncer, false)
@@ -358,4 +375,75 @@ func TestPGActivityReportKeptJournalRecreated(t *testing.T) {
 	pgKeptPush(t, syncer, true)
 	ensureUsageChangeJournalPG(t.Context(), syncer.pg)
 	require.Empty(t, pgKeptBuild(t, store, f, q, true).Sessions)
+}
+
+func TestPGActivityReportKeptSpawnEdgeChangesLauncher(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	local, syncer, store := newUsageJournalFixture(t)
+	pgKeptSession(t, local, "parent", "project-a", "2026-06-12")
+	pgKeptSession(t, local, "owner", "project-b", "2026-06-12")
+	pgKeptSession(t, local, "child", "project-b", "2026-06-14")
+	_, err := local.SetSessionExternalParent(ctx, "child", "parent")
+	require.NoError(t, err)
+	pgKeptPush(t, syncer, false)
+	_, err = syncer.pg.ExecContext(ctx, `DROP FUNCTION mark_activity_spawn() CASCADE; UPDATE sync_metadata SET value='3' WHERE key='usage_change_journal_version'`)
+	require.NoError(t, err)
+	require.NoError(t, EnsureSchema(ctx, syncer.pg, syncer.schema))
+	q, f := pgDayQuery(t, "2026-06-14", "UTC"), db.AnalyticsFilter{Timezone: "UTC", Project: "project-a"}
+	assert.Equal(t, 1, pgKeptBuild(t, store, f, q, true).Report.InteractivePeak.Agents)
+	pgKeptBuild(t, store, f, q, false)
+	_, err = syncer.pg.ExecContext(ctx, `INSERT INTO tool_calls (session_id, tool_name, category, message_ordinal, subagent_session_id) VALUES ('owner', 'Task', 'Task', 0, 'child')`)
+	require.NoError(t, err)
+	assert.Zero(t, pgKeptBuild(t, store, f, q, true).Report.InteractivePeak.Agents)
+	_, err = syncer.pg.ExecContext(ctx, `UPDATE tool_calls SET subagent_session_id = 'parent' WHERE session_id = 'owner'`)
+	require.NoError(t, err)
+	assert.Equal(t, 1, pgKeptBuild(t, store, f, q, true).Report.InteractivePeak.Agents)
+	_, err = syncer.pg.ExecContext(ctx, `UPDATE tool_calls SET subagent_session_id = 'child' WHERE session_id = 'owner'`)
+	require.NoError(t, err)
+	assert.Zero(t, pgKeptBuild(t, store, f, q, true).Report.InteractivePeak.Agents)
+	_, err = syncer.pg.ExecContext(ctx, `DELETE FROM tool_calls WHERE session_id = 'owner' AND subagent_session_id = 'child'`)
+	require.NoError(t, err)
+	assert.Equal(t, 1, pgKeptBuild(t, store, f, q, true).Report.InteractivePeak.Agents)
+}
+
+func TestPGActivityReportKeptLauncherChange(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	local, syncer, store := newUsageJournalFixture(t)
+	pgKeptSession(t, local, "parent", "project-a", "2026-06-12")
+	pgKeptSession(t, local, "child", "project-b", "2026-06-14")
+	pgKeptPush(t, syncer, false)
+	q, f := pgDayQuery(t, "2026-06-14", "UTC"), db.AnalyticsFilter{Timezone: "UTC", Project: "project-a"}
+	assert.Zero(t, pgKeptBuild(t, store, f, q, true).Report.Peak.Agents)
+	pgKeptBuild(t, store, f, q, false)
+	_, err := local.SetSessionExternalParent(ctx, "child", "parent")
+	require.NoError(t, err)
+	pgKeptPush(t, syncer, false)
+	assert.Equal(t, 1, pgKeptBuild(t, store, f, q, true).Report.InteractivePeak.Agents)
+	pgKeptBuild(t, store, f, q, false)
+	parent, err := local.GetSession(ctx, "parent")
+	require.NoError(t, err)
+	parent.IsAutomated = true
+	require.NoError(t, local.UpsertSession(ctx, *parent))
+	require.NoError(t, local.BumpLocalModifiedAt(ctx, parent.ID))
+	pgKeptPush(t, syncer, false)
+	automated := pgKeptBuild(t, store, f, q, true)
+	assert.Zero(t, automated.Report.InteractivePeak.Agents)
+	store.runtimeState().activityKept.DeleteSlots(func(string) bool { return true })
+	store.runtimeState().activityInputs.DeleteSlots(func(string) bool { return true })
+	requirePGKeptEqual(t, automated, pgKeptBuild(t, store, f, q, true))
+	parent.IsAutomated = false
+	require.NoError(t, local.UpsertSession(ctx, *parent))
+	require.NoError(t, local.BumpLocalModifiedAt(ctx, parent.ID))
+	pgKeptPush(t, syncer, false)
+	assert.Equal(t, 1, pgKeptBuild(t, store, f, q, true).Report.InteractivePeak.Agents)
+	_, err = local.ClearSessionExternalParent(ctx, "child")
+	require.NoError(t, err)
+	pgKeptPush(t, syncer, false)
+	cleared := pgKeptBuild(t, store, f, q, true)
+	assert.Zero(t, cleared.Report.InteractivePeak.Agents)
+	store.runtimeState().activityKept.DeleteSlots(func(string) bool { return true })
+	store.runtimeState().activityInputs.DeleteSlots(func(string) bool { return true })
+	requirePGKeptEqual(t, cleared, pgKeptBuild(t, store, f, q, true))
 }

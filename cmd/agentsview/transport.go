@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/url"
@@ -23,6 +24,15 @@ import (
 	"go.kenn.io/agentsview/internal/servicehttp"
 	"go.kenn.io/agentsview/internal/update"
 )
+
+type daemonProgressContextKey struct{}
+
+func daemonProgressWriter(ctx context.Context) io.Writer {
+	if w, ok := ctx.Value(daemonProgressContextKey{}).(io.Writer); ok {
+		return w
+	}
+	return os.Stderr
+}
 
 type transportMode int
 
@@ -161,8 +171,8 @@ func detectTransportContext(
 	if err := ctx.Err(); err != nil {
 		return transport{}, err
 	}
-	if isExternalDaemonStarting(dataDir) {
-		fmt.Fprintln(os.Stderr,
+	if isExternalDaemonStarting(ctx, dataDir) {
+		fmt.Fprintln(daemonProgressWriter(ctx),
 			"server is starting up, waiting...")
 		if waitTimeout <= 0 {
 			waitTimeout = startupWaitTimeout
@@ -177,11 +187,11 @@ func detectTransportContext(
 			return transport{}, err
 		}
 	}
-	if sf := FindDaemonRuntime(dataDir, authToken); sf != nil {
+	if sf := FindDaemonRuntime(ctx, dataDir, authToken); sf != nil {
 		return transportFromRuntime(sf), nil
 	}
-	if IsDaemonStarting(dataDir) {
-		fmt.Fprintln(os.Stderr,
+	if IsDaemonStarting(ctx, dataDir) {
+		fmt.Fprintln(daemonProgressWriter(ctx),
 			"server is starting up, waiting...")
 		if waitTimeout <= 0 {
 			waitTimeout = startupWaitTimeout
@@ -192,16 +202,16 @@ func detectTransportContext(
 		if err := ctx.Err(); err != nil {
 			return transport{}, err
 		}
-		if sf := FindDaemonRuntime(dataDir, authToken); sf != nil {
+		if sf := FindDaemonRuntime(ctx, dataDir, authToken); sf != nil {
 			return transportFromRuntime(sf), nil
 		}
 	}
-	if IsLocalDaemonActive(dataDir, authToken) {
+	if IsLocalDaemonActive(ctx, dataDir, authToken) {
 		directErr := errLocalDaemonUnreachable
 		reason := directErr.Error()
 		incompatible := false
 		ahead := false
-		if rt, err := FindIncompatibleDaemonRuntime(dataDir, authToken); err != nil {
+		if rt, err := FindIncompatibleDaemonRuntime(ctx, dataDir, authToken); err != nil {
 			reason = err.Error()
 			directErr = err
 			incompatible = true
@@ -274,10 +284,14 @@ func ensureTransportContext(
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return transport{}, err
+	}
 	if tr.Mode == transportHTTP {
 		if allowReplacement && (intent == transportIntentRead ||
 			intent == transportIntentArchiveWrite) &&
-			shouldReplaceDaemonRuntime(tr.Runtime, version) {
+			((autostartDisabled && shouldReplaceDaemonRuntime(tr.Runtime, version)) ||
+				(!autostartDisabled && shouldReplaceForLookup(ctx, cfg, tr.Runtime))) {
 			if autostartDisabled {
 				if intent == transportIntentRead {
 					return transport{}, errors.New(
@@ -290,7 +304,6 @@ func ensureTransportContext(
 			if err := guardDaemonAutoStartConfig(*cfg); err != nil {
 				return transport{}, err
 			}
-			cfg.NoSync = cfg.NoSync || tr.Runtime.NoSync
 			rt, err := startBackgroundServeForTransport(
 				ctx, cfg, waitTimeout, allowReplacement,
 			)
@@ -306,14 +319,13 @@ func ensureTransportContext(
 	}
 	if allowReplacement && (intent == transportIntentRead || intent == transportIntentArchiveWrite) &&
 		!autostartDisabled {
-		if rt, err := FindIncompatibleDaemonRuntime(
+		if rt, err := FindIncompatibleDaemonRuntime(ctx,
 			cfg.DataDir, cfg.AuthToken,
 		); err != nil && rt != nil &&
 			shouldReplaceIncompatibleDaemonRuntime(rt, version) {
 			if err := guardDaemonAutoStartConfig(*cfg); err != nil {
 				return transport{}, err
 			}
-			cfg.NoSync = cfg.NoSync || rt.NoSync
 			rt, err := startBackgroundServeForTransport(
 				ctx, cfg, waitTimeout, allowReplacement,
 			)
@@ -413,7 +425,7 @@ func waitForBackgroundLaunchBeforeArchiveWrite(
 	}
 	started := time.Now()
 	deadline := started.Add(waitTimeout)
-	progress := daemonLaunchProgressWriter{w: os.Stderr}
+	progress := daemonLaunchProgressWriter{w: daemonProgressWriter(ctx)}
 	var lastUpdate time.Time
 	for isBackgroundLaunchActive(dataDir) {
 		if backgroundServeProbeHook != nil {
@@ -422,7 +434,7 @@ func waitForBackgroundLaunchBeforeArchiveWrite(
 		if err := ctx.Err(); err != nil {
 			return true, err
 		}
-		if IsDaemonStarting(dataDir) {
+		if IsDaemonStarting(ctx, dataDir) {
 			state := readStartupState(dataDir)
 			if state != nil && state.UpdatedAt.After(lastUpdate) {
 				lastUpdate = state.UpdatedAt
@@ -445,6 +457,17 @@ func waitForBackgroundLaunchBeforeArchiveWrite(
 	return true, ctx.Err()
 }
 
+func shouldReplaceForLookup(ctx context.Context, cfg *config.Config, rt *DaemonRuntime) bool {
+	if shouldReplaceDaemonRuntime(rt, version) {
+		return true
+	}
+	if !cfg.CollectOnNoSync || rt.ReadOnly || !rt.NoSync || !rt.temporary() || rt.Record.Version != version {
+		return false
+	}
+	archiveOnly, err := db.ArchiveOnlyAt(ctx, cfg.DBPath)
+	return err == nil && !archiveOnly
+}
+
 func shouldReplaceDaemonRuntime(rt *DaemonRuntime, currentVersion string) bool {
 	if rt == nil || rt.ReadOnly || rt.Record.Version == currentVersion {
 		return false
@@ -457,11 +480,19 @@ func shouldReplaceDaemonRuntime(rt *DaemonRuntime, currentVersion string) bool {
 	return update.IsNewer(currentVersion, rt.Record.Version)
 }
 
-func longLivedDaemonCompatibilityError(err error) error {
-	return fmt.Errorf("%w\n\nThis long-running client cannot use the running daemon and will not replace it. "+
+type longLivedCompatibilityError struct{ cause error }
+
+func (e *longLivedCompatibilityError) Unwrap() error { return e.cause }
+
+func (e *longLivedCompatibilityError) Error() string {
+	return fmt.Sprintf("%v\n\nThis long-running client cannot use the running daemon and will not replace it. "+
 		"Restart this command with the current agentsview binary (`mcp`, `pg push --watch`, "+
-		"`duckdb push --watch`, or the installed push service). If the daemon still needs "+
-		"replacement, run `agentsview daemon restart` from that install", err)
+		"`clickhouse push --watch`, or the installed push service). If the daemon still needs "+
+		"replacement, run `agentsview daemon restart` from that install", e.cause)
+}
+
+func longLivedDaemonCompatibilityError(err error) error {
+	return &longLivedCompatibilityError{cause: err}
 }
 
 func shouldReplaceIncompatibleDaemonRuntime(

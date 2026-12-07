@@ -78,7 +78,7 @@ type PreparedDeltaImport struct {
 	save                func(*db.DB, *syncpkg.Engine, remotePathMap) error
 	apply               func(context.Context, string, []string, map[string]int64) error
 
-	antigravityTitleStates map[string]parser.SQLiteContainerState
+	antigravityTitleStates map[string]parser.AntigravityTitleState
 }
 
 func (im Importer) PreparePending(
@@ -127,6 +127,7 @@ func (im Importer) PreparePending(
 	}
 	config.ArchiveContent = im.DB.ArchiveContent()
 	config.CompleteSourceMirror = im.completeSourceMirror
+	config.OriginMetadata = im.OriginMetadata
 
 	physicalPaths := make([]string, 0, len(request.Journal.Entries))
 	for _, entry := range request.Journal.Entries {
@@ -176,7 +177,7 @@ func (im Importer) PreparePending(
 	pruned, pruneStats := pruneRemoteSkipCache(
 		remoteCache, layout, plan, request.Journal, invalidateProviders...,
 	)
-	if request.ResetAttemptCache && len(request.ScopedProviders) == 0 {
+	if request.ResetAttemptCache && request.ScopedProviders == nil {
 		pruned = make(map[string]int64)
 		pruneStats = CachePruneStats{
 			HostWideScope: true,
@@ -203,7 +204,7 @@ func (im Importer) PreparePending(
 	var persistErr error
 	if len(deleted) > 0 {
 		if request.Journal.InvalidateAll ||
-			request.ResetAttemptCache && len(request.ScopedProviders) == 0 {
+			request.ResetAttemptCache && request.ScopedProviders == nil {
 			persistErr = replace(ctx, im.Host, pruned)
 		} else {
 			persistErr = apply(ctx, im.Host, deleted, nil)
@@ -330,10 +331,7 @@ func (pending *PreparedDeltaImport) Execute(
 	case deltaImportOutcome(engineStats) != JournalRetired:
 		stats.JournalOutcome = deltaImportOutcome(engineStats)
 		if processErr == nil {
-			processErr = fmt.Errorf(
-				"remote import processing incomplete: aborted=%t failed=%d deferred=%d",
-				engineStats.Aborted, engineStats.Failed, engineStats.Deferred,
-			)
+			processErr = requireCompleteProcessing(engineStats)
 		}
 	default:
 		if err := ctx.Err(); err != nil {

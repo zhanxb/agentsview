@@ -70,10 +70,11 @@ func (e *Engine) validateSourceSessionOwnership(ctx context.Context, res process
 
 func (e *Engine) writeAttachedStaged(ctx context.Context, prepared preparedSessionWrite, pw pendingWrite, provenance *db.ArchiveSessionProvenance) error {
 	observation, hasObservation := e.projectIdentityObservationForWrite(pw, prepared.Session)
-	snapshotProject := pw.sess.Project
+	snapshotProject := e.snapshotProjectForWrite(ctx, pw, prepared.Session)
 	write := db.SessionBatchWrite{
 		CodexForkState: prepared.codexForkState, StagedToolKeys: prepared.stagedToolKeys,
 		Session: prepared.Session, Messages: prepared.Messages, UsageEvents: prepared.UsageEvents, PlanUsage: prepared.PlanUsage,
+		SessionTotal: prepared.SessionTotal, ReplaceSessionTotal: true,
 		ToolResultImages: &e.toolResultImages, ArchiveProvenance: provenance,
 		IdentityObservation: identityObservationOrZero(observation, hasObservation), IdentitySnapshotProject: &snapshotProject,
 		ReplaceMessages: true, DataVersion: dataVersionForWrite(pw), SkipSignalUpdates: e.disableSignalRecompute,

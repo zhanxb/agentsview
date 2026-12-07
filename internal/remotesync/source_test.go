@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,6 +26,9 @@ import (
 // dirSource serves one remote directory tree in-process with the same
 // package functions the remote side uses.
 type dirSource struct {
+	// ignoreAppends serves like a server that predates DeltaAppends.
+	ignoreAppends bool
+
 	targets  TargetSet
 	encoding ArchiveEncoding
 }
@@ -60,7 +64,11 @@ func (s dirSource) Archive(ctx context.Context, request ArchiveRequest) (*Archiv
 	}
 	var err error
 	if request.DeltaFiles != nil {
-		err = WriteArchiveFiles(ctx, out, s.targets, request.DeltaFiles)
+		appends := appendBasesByPath(request.DeltaAppends)
+		if s.ignoreAppends {
+			appends = nil
+		}
+		err = writeArchiveFiles(ctx, out, s.targets, request.DeltaFiles, appends)
 	} else {
 		err = WriteArchive(ctx, out, request.TargetSet)
 	}
@@ -114,7 +122,8 @@ func TestRemoteSyncImportsThroughNonHTTPSource(t *testing.T) {
 type paddedSource struct {
 	dirSource
 	padDir      string
-	refuseDelta bool
+	deltaStatus int
+	failBatch   int
 	deltas      *[]int
 }
 
@@ -153,8 +162,8 @@ func (s paddedSource) Archive(ctx context.Context, request ArchiveRequest) (*Arc
 			size += len(path)
 		}
 		*s.deltas = append(*s.deltas, size)
-		if s.refuseDelta {
-			return nil, &StatusError{Code: 400, Status: "400 Bad Request"}
+		if s.deltaStatus != 0 && len(*s.deltas) == s.failBatch {
+			return nil, &StatusError{Code: s.deltaStatus, Status: fmt.Sprintf("%d %s", s.deltaStatus, http.StatusText(s.deltaStatus))}
 		}
 	}
 	return s.dirSource.Archive(ctx, request)
@@ -163,11 +172,14 @@ func (s paddedSource) Archive(ctx context.Context, request ArchiveRequest) (*Arc
 func TestRemoteSyncAppliesAChangeTooLargeToHoldInMemory(t *testing.T) {
 	tests := []struct {
 		name        string
-		refuseDelta bool
+		deltaStatus int
+		failBatch   int
 		wantDeltas  int
+		wantErr     bool
 	}{
-		{"in delta batches", false, 2},
-		{"from the full archive after a refused delta", true, 1},
+		{"in delta batches", 0, 0, 2, false},
+		{"from the full archive after a refused delta", 400, 1, 1, false},
+		{"server error in second batch", 500, 2, 2, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -209,11 +221,24 @@ func TestRemoteSyncAppliesAChangeTooLargeToHoldInMemory(t *testing.T) {
 				Host: "devbox", DataDir: dataDir, DB: database,
 				Source: paddedSource{
 					dirSource: source, padDir: padDir,
-					refuseDelta: tt.refuseDelta, deltas: &deltas,
+					deltaStatus: tt.deltaStatus, failBatch: tt.failBatch, deltas: &deltas,
 				},
 				Progress: func(p syncpkg.Progress) { progress = append(progress, p) },
 			}.Run(t.Context())
 
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Len(t, deltas, tt.wantDeltas)
+				_, err = RemoteSync{
+					Host: "devbox", DataDir: dataDir, DB: database,
+					Source: paddedSource{dirSource: source, padDir: padDir, deltas: &deltas},
+				}.Run(t.Context())
+				require.NoError(t, err)
+				sessions, err := database.ListSessions(t.Context(), db.SessionFilter{})
+				require.NoError(t, err)
+				assert.Len(t, sessions.Sessions, 2)
+				return
+			}
 			require.NoError(t, err)
 			assert.Equal(t, FullImportJournalOverflow, stats.FullReason)
 			assert.Len(t, deltas, tt.wantDeltas)
@@ -235,7 +260,7 @@ func TestRemoteSyncAppliesAChangeTooLargeToHoldInMemory(t *testing.T) {
 				}
 			}
 			fallback := "devbox refused a partial download; downloading the full session archive instead"
-			if tt.refuseDelta {
+			if tt.deltaStatus != 0 {
 				// The first batch is refused before any of it downloads.
 				assert.Empty(t, batches)
 				assert.Contains(t, details, fallback)

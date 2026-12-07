@@ -29,15 +29,8 @@ func newFrictionRunner(cfg config.Config, store frictionRunnerStore, now func() 
 	if !cfg.Friction.Enabled || store == nil {
 		return nil, nil
 	}
-	if local, ok := store.(interface{ ArchiveContent() config.ArchiveContent }); ok && local.ArchiveContent().UsageOnly() {
-		return nil, nil
-	}
-	if capable, ok := store.(interface{ FrictionAvailable() bool }); ok {
-		if !capable.FrictionAvailable() {
-			log.Printf("friction review disabled: this store cannot write friction tables")
-			return nil, nil
-		}
-	} else if store.ReadOnly() {
+	if !review.Supported(store, store.ReadOnly()) {
+		log.Print("friction review disabled: store cannot run Friction Log")
 		return nil, nil
 	}
 	zone := strings.TrimSpace(os.Getenv("AGENTSVIEW_FRICTION_TZ"))
@@ -60,10 +53,16 @@ func newFrictionRunner(cfg config.Config, store frictionRunnerStore, now func() 
 	if err != nil {
 		return nil, err
 	}
-	return &review.Runner{
+	runner := &review.Runner{
 		Store: store, Loc: loc, Now: now,
 		BackfillDays: cfg.Friction.BackfillDays, SeatPatterns: patterns,
-	}, nil
+	}
+	if source, ok := store.(review.DiagnosticSource); ok {
+		if capable, ok := store.(interface{ FrictionDiagnosticsAvailable() bool }); !ok || capable.FrictionDiagnosticsAvailable() {
+			runner.Diagnostics = source
+		}
+	}
+	return runner, nil
 }
 
 // frictionExclusive keeps a detached daemon alive and serializes digest work

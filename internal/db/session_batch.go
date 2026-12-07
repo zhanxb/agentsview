@@ -1,10 +1,12 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/export"
@@ -15,6 +17,7 @@ import (
 // complete message set to store, the computed signal values,
 // and the data version to stamp after messages are written.
 type SessionBatchWrite struct {
+	artifactImport bool
 	CodexForkState *CodexForkState
 	// StagedToolKeys maps final occurrence keys back to the parsed scratch keys.
 	StagedToolKeys    map[string]string
@@ -23,7 +26,15 @@ type SessionBatchWrite struct {
 	Messages          []Message
 	UsageEvents       []UsageEvent
 	// PlanUsage replaces the session's plan usage row; nil removes it.
-	PlanUsage           *SessionPlanUsage
+	PlanUsage *SessionPlanUsage
+	// CodexCloudAccount records the Codex cloud account key of an imported
+	// chat; empty leaves the stored key unchanged.
+	CodexCloudAccount string
+	// SessionTotal replaces the session's recorded total when
+	// ReplaceSessionTotal is set; nil then removes it. Writes that are not
+	// a full parse leave the stored total alone.
+	SessionTotal        *SessionUsageTotal
+	ReplaceSessionTotal bool
 	IdentityObservation export.ProjectIdentityObservation
 	// IdentitySnapshotProject distinguishes legacy omission (nil, use the
 	// aggregate project) from an explicit empty parser source (omit snapshot).
@@ -35,9 +46,14 @@ type SessionBatchWrite struct {
 	SkipSignalUpdates bool
 	DataVersion       int
 	ReplaceMessages   bool
+	// ReplaceIfStale promotes a complete transcript write to replacement when
+	// the stored session has an older nonzero data_version. Leave false for
+	// append, stored-row completion, and metadata-only writes so omitted rows
+	// are never deleted.
+	ReplaceIfStale bool
 	// KeepTrashedCopyOnlyOnPinLoss limits ReplaceSessionKeepingTrashedCopy to replacements that lose a pin or note.
 	KeepTrashedCopyOnlyOnPinLoss bool
-	// CompleteStoredRows lets an append write complete stored rows at stored ordinals: it sets results on stored calls that are still empty and replaces stored text with longer text that starts with it (IsTextExtension). Rows keep their IDs; other stored rows are untouched.
+	// CompleteStoredRows lets an append write complete stored rows at stored ordinals: it sets results on stored calls that are still empty, replaces stored text with longer text that starts with it (IsTextExtension), and fills a missing model or source identity. Rows keep their IDs; other stored rows are untouched.
 	// Results come from ToolCall.ResultContent and ResultContentLength; result events are not written.
 	CompleteStoredRows bool
 	// RejectMessageCountDecrease prevents full replacement with fewer messages.
@@ -65,7 +81,6 @@ func (db *DB) storageSessionBatchWrite(write SessionBatchWrite) SessionBatchWrit
 	write.Messages = db.projectSessionBatchMessages(write)
 	if db.ArchiveContent().OmitsToolContent() {
 		write.Signals.ToolObservations = []ToolObservation{}
-		write.Checkpoint, write.CheckpointBlobs = nil, nil
 	}
 	write.Session, write.Messages = db.sessionAndMessagesForStorage(write.Session, write.Messages)
 	if db.usageOnlyStorage() {
@@ -189,12 +204,7 @@ func (db *DB) WriteSessionBatchContext(
 		}
 
 		var sessionRecallRevocations recallEvidenceRevocationEvents
-		messagesWritten, err := db.writeOneSessionBatchTx(
-			ctx, tx, ctxTx,
-			write,
-			&sessionRecallRevocations,
-			db.usageOnlyStorage(), nil,
-		)
+		messagesWritten, copyID, err := db.writeSessionBatchPreservingPinsTx(ctx, tx, ctxTx, write, &sessionRecallRevocations)
 		switch {
 		case err == nil:
 			if _, err := ctxTx.Exec("RELEASE SAVEPOINT " + savepoint); err != nil {
@@ -211,6 +221,9 @@ func (db *DB) WriteSessionBatchContext(
 			result.WrittenMessages += messagesWritten
 			result.WrittenIndexes = append(result.WrittenIndexes, i)
 			writtenUsageIDs = append(writtenUsageIDs, write.Session.ID)
+			if copyID != "" {
+				writtenUsageIDs = append(writtenUsageIDs, copyID)
+			}
 		case errors.Is(err, ErrSessionExcluded),
 			errors.Is(err, ErrSessionTrashed):
 			if rerr := rollbackSavepoint(ctxTx, savepoint); rerr != nil {
@@ -241,6 +254,60 @@ func (db *DB) WriteSessionBatchContext(
 	db.notifyUsageSessions(writtenUsageIDs)
 	pendingRecallRevocations.flush()
 	return result, nil
+}
+
+func (db *DB) writeSessionBatchPreservingPinsTx(ctx context.Context, tx *sql.Tx, queries contextTransaction, write SessionBatchWrite, pending *recallEvidenceRevocationEvents) (int, string, error) {
+	var count int
+	if write.ReplaceMessages && write.KeepTrashedCopyOnlyOnPinLoss {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pinned_messages WHERE session_id = ?`, write.Session.ID).Scan(&count); err != nil {
+			return 0, "", err
+		}
+	}
+	if count == 0 {
+		n, err := db.writeOneSessionBatchTx(ctx, tx, queries, write, pending, db.usageOnlyStorage(), nil)
+		return n, "", err
+	}
+	src, err := db.GetArtifactExportSession(ctx, write.Session.ID)
+	if err != nil {
+		return 0, "", fmt.Errorf("reading session for pin preservation: %w", err)
+	}
+	if src == nil {
+		return 0, "", fmt.Errorf("session %s missing during pin preservation", write.Session.ID)
+	}
+	stored, err := sessionMessagesTx(ctx, tx, write.Session.ID)
+	if err != nil {
+		return 0, "", err
+	}
+	events, err := usageEventsWithQuerier(ctx, tx, write.Session.ID, 0)
+	if err != nil {
+		return 0, "", err
+	}
+	planUsage, err := sessionPlanUsageWithQuerier(ctx, tx, write.Session.ID)
+	if err != nil {
+		return 0, "", err
+	}
+	parent, err := loadSessionExternalParent(ctx, tx, write.Session.ID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, "", err
+	}
+	var pins []savedPin
+	n, err := db.writeOneSessionBatchTx(ctx, tx, queries, write, pending, db.usageOnlyStorage(), &pins)
+	if err != nil {
+		return 0, "", err
+	}
+	var restored int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pinned_messages p JOIN messages m ON m.id = p.message_id WHERE p.session_id = ?`, write.Session.ID).Scan(&restored); err != nil {
+		return 0, "", err
+	}
+	pins = slices.DeleteFunc(pins, func(pin savedPin) bool { return pin.messageFound == 0 })
+	if restored >= len(pins) {
+		return n, "", nil
+	}
+	copyID, err := db.writeTrashedSessionCopyTx(ctx, tx, queries, *src, stored, events, planUsage, pins, parent, pending)
+	if err == nil {
+		_, err = linkSubagentSessionsForSessionsTx(ctx, tx, []string{write.Session.ID, copyID})
+	}
+	return n, copyID, err
 }
 
 // WriteSessionBatchAtomic writes all sessions in one
@@ -480,7 +547,8 @@ func (db *DB) writeOneSessionBatchTx(
 		return 0, err
 	}
 	replaceMessages := write.ReplaceMessages ||
-		upsertResult.sourceMissing
+		upsertResult.sourceMissing ||
+		(write.ReplaceIfStale && upsertResult.stale)
 	queueGenerationBefore, queueExistedBefore, err := artifactExportGenerationTx(
 		queries, write.Session.ID,
 	)
@@ -510,18 +578,54 @@ func (db *DB) writeOneSessionBatchTx(
 		)
 	}
 
-	if err := writeSessionBatchMetadataTx(ctx, tx, queries, write, upsertResult); err != nil {
+	if err := db.writeSessionBatchMetadataTx(ctx, tx, queries, write, upsertResult); err != nil {
 		return 0, err
 	}
 
 	msgs := write.Messages
 	var pins []savedPin
-	filled, extended := 0, 0
+	filled, completed := 0, 0
+	var imageDiff *messageDiffPlan
+	useDiff := false
+	var diffPlan messageDiffPlan
 	if replaceMessages && sessionExists {
-		if err := reconcileConversationMessagesTx(queries, write.Session.ID, msgs, true, usageOnly); err != nil {
+		if !write.SkipSignalUpdates {
+			ApplyToolObservations(msgs, write.Signals.ToolObservations)
+		}
+		carry := carryRepositoryTouches
+		if write.artifactImport {
+			carry = saveObservedRepositoryTouches
+		}
+		if err := carry(queries, write.Session.ID, msgs); err != nil {
 			return 0, err
 		}
-		if replacementTranscriptChanged {
+		diffPlan, useDiff = planSessionMessageDiff(stored, msgs)
+		// Batch replacements keep message rowids in place when ordinal
+		// structure and message bodies are unchanged (metadata, dialogue,
+		// token-usage, or source-id upgrades). Transcript growth or body
+		// rewrites keep the full delete+reinsert path so ordinal-drift
+		// recovery and mirror push semantics match non-diff replacements.
+		if useDiff && (diffPlan.bodyChanged || len(diffPlan.inserts) > 0) {
+			useDiff = false
+		}
+		if useDiff {
+			needsPinRemap, err := messageDiffNeedsPinRemapTx(ctx, tx, diffPlan)
+			if err != nil {
+				return 0, err
+			}
+			if needsPinRemap {
+				useDiff = false
+			}
+		}
+		if !write.SkipSignalUpdates && write.Signals.ToolObservations != nil {
+			if !useDiff || retainedToolObservationsMatch(stored, msgs, diffPlan) {
+				write.Signals.ToolObservations = nil
+			}
+		}
+		if err := reconcileReplacedConversationTx(queries, write.Session.ID, msgs, diffPlan, useDiff, usageOnly); err != nil {
+			return 0, err
+		}
+		if !useDiff {
 			pins, err = savePinsTx(queries, write.Session.ID, msgs)
 			if err != nil {
 				return 0, err
@@ -533,22 +637,20 @@ func (db *DB) writeOneSessionBatchTx(
 				return 0, err
 			}
 		} else {
-			// Keep IDs held by open clients. Parser metadata can still change
-			// without changing the transcript, so refresh those rows in place.
-			byOrdinal := make(map[int]Message, len(stored))
-			for _, msg := range stored {
-				byOrdinal[msg.Ordinal] = msg
-			}
-			var plan messageDiffPlan
-			for _, msg := range msgs {
-				old := byOrdinal[msg.Ordinal]
-				if !messageRowEqual(old, msg) {
-					plan.updates = append(plan.updates, messageDiffUpdate{id: old.ID, msg: msg})
+			// The rows keep their pins, but a caller that copies the old
+			// transcript still needs them for the copy. That includes a
+			// usage-only replace whose retained rows are all unchanged.
+			if pinSnapshot != nil {
+				snapshot, err := savePinsTx(queries, write.Session.ID, msgs)
+				if err != nil {
+					return 0, err
 				}
+				*pinSnapshot = snapshot
 			}
-			if err := applySessionMessageDiffTx(ctx, tx, write.Session.ID, plan); err != nil {
+			if err := applySessionMessageDiffTx(ctx, tx, write.Session.ID, diffPlan); err != nil {
 				return 0, err
 			}
+			imageDiff = &diffPlan
 			msgs = nil
 		}
 	} else {
@@ -563,7 +665,7 @@ func (db *DB) writeOneSessionBatchTx(
 			if err != nil {
 				return 0, err
 			}
-			extended, err = extendTruncatedTextTx(
+			completed, err = completeStoredMessagesTx(
 				queries, write.Session.ID, msgs, maxOrd,
 			)
 			if err != nil {
@@ -575,7 +677,7 @@ func (db *DB) writeOneSessionBatchTx(
 			return 0, err
 		}
 	}
-	transcriptChanged := len(msgs) > 0 || filled > 0 || extended > 0
+	transcriptChanged := len(msgs) > 0 || filled > 0 || completed > 0
 	if replaceMessages && sessionExists {
 		transcriptChanged = replacementTranscriptChanged
 	}
@@ -598,7 +700,7 @@ func (db *DB) writeOneSessionBatchTx(
 			return 0, err
 		}
 	}
-	if extended > 0 {
+	if completed > 0 {
 		active, err := conversationExportActiveTx(queries)
 		if err != nil {
 			return 0, err
@@ -623,8 +725,35 @@ func (db *DB) writeOneSessionBatchTx(
 		if err := bump(queries, write.Session.ID); err != nil {
 			return 0, err
 		}
+	} else if replaceMessages && sessionExists && dialogueMessagesChanged(stored, write.Messages) {
+		if err := bumpSearchChangeRevisionTx(queries); err != nil {
+			return 0, err
+		}
 	}
-	if replaceMessages && sessionExists || filled > 0 || extended > 0 {
+	if !usageOnly {
+		if replaceMessages {
+			if err := refreshSessionPromptPRLinksFromMessagesTx(ctx, queries, write.Session.ID, write.Messages); err != nil {
+				return 0, err
+			}
+		} else if completed > 0 || upsertResult.structuredPRLinksChanged {
+			if err := refreshSessionPromptPRLinksTx(ctx, queries, write.Session.ID); err != nil {
+				return 0, err
+			}
+		} else if err := appendSessionPromptPRLinksTx(ctx, queries, write.Session.ID, msgs); err != nil {
+			return 0, err
+		}
+	}
+	if imageDiff != nil {
+		err = refreshMessageDiffImageTextTx(queries, write.Session.ID, *imageDiff, true)
+	} else if !sessionExists || replaceMessages || filled > 0 {
+		err = refreshImageTextOccurrencesTx(queries, write.Session.ID)
+	} else {
+		err = refreshIncrementalImageTextOccurrencesTx(queries, write.Session.ID, msgs, nil)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if (replaceMessages && sessionExists && (!useDiff || len(diffPlan.updates) > 0 || len(diffPlan.inserts) > 0)) || filled > 0 || completed > 0 {
 		if err := reconcileRecallEvidenceForSessionTx(
 			ctx,
 			tx,
@@ -682,7 +811,7 @@ func (db *DB) writeOneSessionBatchTx(
 			return 0, err
 		}
 	}
-	if write.ReplaceMessages {
+	if replaceMessages {
 		if write.Checkpoint == nil || write.CheckpointBlobs == nil {
 			if err := deleteParserCheckpointTx(ctx, tx, write.Session.ID); err != nil {
 				return 0, err
@@ -692,7 +821,7 @@ func (db *DB) writeOneSessionBatchTx(
 			blobs := *write.CheckpointBlobs
 			checkpoint.SessionID = write.Session.ID
 			blobs.SessionID = write.Session.ID
-			if err := upsertParserCheckpointTx(tx, checkpoint, blobs); err != nil {
+			if err := db.upsertParserCheckpointTx(ctx, tx, checkpoint, blobs); err != nil {
 				return 0, err
 			}
 		}
@@ -703,10 +832,27 @@ func (db *DB) writeOneSessionBatchTx(
 		return 0, err
 	}
 
+	if useDiff {
+		return len(write.Messages), nil
+	}
 	return len(msgs), nil
 }
 
 func sessionMessagesTx(
+	ctx context.Context, tx *sql.Tx, sessionID string,
+) ([]Message, error) {
+	msgs, err := sessionMessageRowsTx(ctx, tx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := attachToolCallsWithQuerier(ctx, tx, msgs); err != nil {
+		return nil, err
+	}
+	return msgs, nil
+}
+
+// sessionMessageRowsTx reads a session's message rows without their tool calls.
+func sessionMessageRowsTx(
 	ctx context.Context, tx *sql.Tx, sessionID string,
 ) ([]Message, error) {
 	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
@@ -728,9 +874,6 @@ func sessionMessagesTx(
 	}
 	if closeErr != nil {
 		return nil, closeErr
-	}
-	if err := attachToolCallsWithQuerier(ctx, tx, msgs); err != nil {
-		return nil, err
 	}
 	return msgs, nil
 }
@@ -796,50 +939,63 @@ func fillEmptyToolResultsTx(
 	return filled, nil
 }
 
-// extendTruncatedTextTx writes candidate text into stored messages at
-// ordinals up to maxOrd whose stored text the candidate extends. It updates the
-// content, length, and dialogue projection by row ID.
-func extendTruncatedTextTx(
+// completeStoredMessagesTx extends text and fills missing models and source identities at stored
+// ordinals up to maxOrd, preserving message IDs and unrelated fields.
+func completeStoredMessagesTx(
 	tx transactionQueries, sessionID string, msgs []Message, maxOrd int,
 ) (int, error) {
-	extended := 0
+	completed := 0
 	for _, m := range msgs {
 		if m.Ordinal > maxOrd {
 			continue
 		}
 		var id int64
-		var stored, thinking string
+		var stored, thinking, model, sourceUUID, sourceParentUUID string
+		var dialogue *string
+		var dialogueIsContent bool
+		var contentLength int
 		err := tx.QueryRow(
-			`SELECT id, content, thinking_text FROM messages
+			`SELECT id, content, content_length, thinking_text, model, source_uuid, source_parent_uuid,
+			        dialogue_text, dialogue_is_content
+			 FROM messages
 			 WHERE session_id = ? AND ordinal = ?`,
 			sessionID, m.Ordinal,
-		).Scan(&id, &stored, &thinking)
+		).Scan(&id, &stored, &contentLength, &thinking, &model, &sourceUUID, &sourceParentUUID,
+			&dialogue, &dialogueIsContent)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			return 0, fmt.Errorf(
-				"extending text for %s ordinal %d: %w",
+				"completing message for %s ordinal %d: %w",
 				sessionID, m.Ordinal, err,
 			)
 		}
-		if !IsTextExtension(stored, m.Content) {
+		extended := IsTextExtension(stored, m.Content)
+		filledUUID := cmp.Or(sourceUUID, m.SourceUUID)
+		filledParentUUID := cmp.Or(sourceParentUUID, m.SourceParentUUID)
+		if !extended && model == cmp.Or(model, m.Model) && sourceUUID == filledUUID && sourceParentUUID == filledParentUUID {
 			continue
 		}
-		dialogue, dialogueIsContent := StoredDialogue(m.Content, thinking, m.DialogueText)
+		if extended {
+			stored, contentLength = m.Content, m.ContentLength
+			dialogue, dialogueIsContent = StoredDialogue(m.Content, thinking, m.DialogueText)
+		}
 		if _, err := tx.Exec(
-			`UPDATE messages SET content = ?, content_length = ?, dialogue_text = ?, dialogue_is_content = ?
+			`UPDATE messages SET content = ?, content_length = ?, model = ?, source_uuid = ?, source_parent_uuid = ?,
+			        dialogue_text = ?, dialogue_is_content = ?
 			 WHERE id = ?`,
-			m.Content, m.ContentLength, dialogue, dialogueIsContent, id,
+			stored, contentLength, cmp.Or(model, m.Model), filledUUID, filledParentUUID,
+			dialogue, dialogueIsContent, id,
 		); err != nil {
 			return 0, fmt.Errorf(
-				"extending text for %s ordinal %d: %w",
+				"completing message for %s ordinal %d: %w",
 				sessionID, m.Ordinal, err,
 			)
 		}
-		extended++
+		completed++
 	}
-	return extended, nil
+	return completed, nil
 }
 
 func messagesAfterOrdinal(msgs []Message, maxOrd int) []Message {
@@ -877,7 +1033,7 @@ func (db *DB) upsertSessionBatchTx(ctx context.Context, tx *sql.Tx, write Sessio
 	return upsertResult, nil
 }
 
-func writeSessionBatchMetadataTx(ctx context.Context, tx *sql.Tx, queries transactionQueries, write SessionBatchWrite, upsertResult sessionUpsertResult) error {
+func (db *DB) writeSessionBatchMetadataTx(ctx context.Context, tx *sql.Tx, queries transactionQueries, write SessionBatchWrite, upsertResult sessionUpsertResult) error {
 	if write.IdentityObservation.Project != "" {
 		normalized, err := normalizeProjectIdentityObservation(
 			write.IdentityObservation,
@@ -899,14 +1055,14 @@ func writeSessionBatchMetadataTx(ctx context.Context, tx *sql.Tx, queries transa
 	if write.IdentityObservation.Project != "" {
 		var err error
 		if write.IdentitySnapshotProject == nil {
-			err = upsertProjectIdentityObservationTxContext(
+			err = db.upsertProjectIdentityObservationTxContext(
 				ctx, tx, write.IdentityObservation,
 			)
 		} else {
-			err = upsertProjectIdentityObservationWithSnapshotProjectTxContext(
+			err = db.upsertProjectIdentityObservationWithSnapshotProjectTxContext(
 				ctx, tx, write.IdentityObservation,
 				*write.IdentitySnapshotProject,
-				upsertResult.inserted, true,
+				upsertResult.inserted, true, write.Session.RecordedProject,
 			)
 		}
 		if err != nil {
@@ -928,6 +1084,13 @@ func writeSessionBatchMetadataTx(ctx context.Context, tx *sql.Tx, queries transa
 	if err := writeCodexForkStateTx(ctx, tx, write.Session.ID, write.CodexForkState); err != nil {
 		return err
 	}
+	if write.CodexCloudAccount != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO codex_cloud_accounts(session_id, account_key) VALUES (?, ?)
+		 ON CONFLICT(session_id) DO UPDATE SET account_key = excluded.account_key`,
+			write.Session.ID, write.CodexCloudAccount); err != nil {
+			return fmt.Errorf("recording Codex cloud account: %w", err)
+		}
+	}
 	if err := replaceSessionUsageEventsTx(
 		queries, write.Session.ID, write.UsageEvents, false,
 	); err != nil {
@@ -937,6 +1100,13 @@ func writeSessionBatchMetadataTx(ctx context.Context, tx *sql.Tx, queries transa
 		queries, write.Session.ID, write.PlanUsage, false,
 	); err != nil {
 		return err
+	}
+	if write.ReplaceSessionTotal {
+		if err := replaceSessionUsageTotalTx(
+			queries, write.Session.ID, write.SessionTotal, false,
+		); err != nil {
+			return err
+		}
 	}
 
 	return nil

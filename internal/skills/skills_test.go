@@ -45,7 +45,7 @@ func TestRenderPackage_HarnessArtifacts(t *testing.T) {
 	}, renderedPaths(agents))
 }
 
-func TestRenderPluginPackageReusesClaudeArtifacts(t *testing.T) {
+func TestRenderPluginPackage(t *testing.T) {
 	standalone, err := RenderPackage(HarnessClaude, "0.1.0", Remote{})
 	require.NoError(t, err)
 
@@ -56,10 +56,17 @@ func TestRenderPluginPackageReusesClaudeArtifacts(t *testing.T) {
 		"skills/agentsview-finding-history/LICENSE",
 		"agents/agentsview-search-conversations.md",
 	}, renderedPaths(plugin))
-	for _, artifact := range plugin {
-		assert.Equal(t, artifactByBase(t, standalone,
-			filepath.Base(artifact.RelativePath)).Content, artifact.Content)
-	}
+	assert.Equal(t, artifactByBase(t, standalone, licenseFileName).Content,
+		artifactByBase(t, plugin, licenseFileName).Content)
+	agent := artifactByBase(t, plugin, "agentsview-search-conversations.md").Content
+	assert.Contains(t, strings.Split(agent, "\n"), "tools: mcp__plugin_agentsview-memory_agentsview__search_content, mcp__plugin_agentsview-memory_agentsview__get_messages, mcp__agentsview__search_content, mcp__agentsview__get_messages")
+	assert.Contains(t, agent, "Choose exactly one server for this task")
+	assert.Contains(t, agent, "Use only the chosen server for every search and message read")
+	assert.Contains(t, agent, "`mcp__plugin_agentsview-memory_agentsview__search_content` when registered; otherwise use `mcp__agentsview__search_content`")
+	assert.Contains(t, agent, "`mcp__plugin_agentsview-memory_agentsview__get_messages` or `mcp__agentsview__get_messages` using the same server as the search")
+	standaloneAgent := artifactByBase(t, standalone, "agentsview-search-conversations.md").Content
+	assert.NotContains(t, standaloneAgent, "mcp__plugin_")
+	assert.NotContains(t, standaloneAgent, "Choose exactly one server for this task")
 }
 
 func TestRenderPackage_ProtectsLicenseEdits(t *testing.T) {
@@ -114,6 +121,38 @@ func TestRenderRecallWorkflowContract(t *testing.T) {
 	assert.NotContains(t, skill, "mcp__plugin_episodic-memory")
 	assert.NotContains(t, skill, "50-100x")
 
+	for _, tc := range []struct {
+		name string
+		full bool
+	}{{"full MCP", true}, {"memory MCP", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			guide, err := MCPGuide(tc.full)
+			require.NoError(t, err)
+			// Compare sentences independent of their Markdown line wrapping.
+			text := strings.Join(strings.Fields(guide), " ")
+			for _, want := range []string{
+				"hit ordinal as `around`", "`mode: substring`", "`pattern`", "body_cursor",
+				"include the hit role in the get_messages roles array when it is eligible (for example, tool)",
+				"Verify that the returned ordinal contains the match before citing it",
+				"If the matching message cannot be read, disclose the gap",
+			} {
+				assert.Contains(t, text, want)
+			}
+			assert.NotContains(t, guide, "name: agentsview-finding-history")
+			assert.NotContains(t, guide, "## CLI fallback")
+			assert.NotContains(t, guide, "Before delegating")
+			if tc.full {
+				for _, want := range []string{"get_tool_calls with session_id", "result_cursor", "Several calls can share the same message ordinal", "match the saved input or result text", "report the uncertainty", "later transcript", "linkage as unverified"} {
+					assert.Contains(t, text, want)
+				}
+			} else {
+				assert.Contains(t, text, "tool results as unread evidence")
+				assert.NotContains(t, text, "get_tool_calls")
+				assert.NotContains(t, text, "linkage as unverified")
+			}
+		})
+	}
+
 	license := artifactByBase(t, rendered, licenseFileName).Content
 	assert.Contains(t, license, "Copyright (c) 2025 Jesse Vincent")
 	assert.Contains(t, license, "Permission is hereby granted")
@@ -136,6 +175,14 @@ func TestRenderClaudeSkillDelegationGuard(t *testing.T) {
 	assert.Contains(t, skill, ".claude/agents/` directory")
 	assert.Contains(t, skill, "without that header")
 	assert.Contains(t, skill, "registered as `agentsview`")
+
+	plugin, err := RenderPluginPackage("dev")
+	require.NoError(t, err)
+	pluginSkill := artifactByBase(t, plugin, "SKILL.md").Content
+	assert.Contains(t, pluginSkill, "Use the `agentsview-memory:agentsview-search-conversations` agent")
+	assert.Contains(t, pluginSkill, "the agent and AgentsView memory tools are available")
+	assert.Contains(t, pluginSkill, "If the agent reports that it could not search,\n   follow the remaining steps directly instead of delegating.")
+	assert.NotContains(t, pluginSkill, "Before delegating, verify the agent")
 }
 
 func TestRenderClaudeSearchAgentContract(t *testing.T) {
@@ -173,6 +220,26 @@ func TestRenderClaudeSearchAgentContract(t *testing.T) {
 	assert.Contains(t, agent, "Do not invent a project filter")
 	assert.NotContains(t, agent, "% match")
 	assert.NotContains(t, agent, "Copyright (c) 2025 Jesse Vincent")
+}
+
+// Local SQLite search already ranks messages holding some of the query words,
+// so only skills aimed at a remote daemon keep the shorter substring retry.
+func TestRenderSubstringRetryOnlyForRemote(t *testing.T) {
+	const retry = "try short `mode: substring` queries"
+	for _, tc := range []struct {
+		remote Remote
+		want   bool
+	}{
+		{Remote{}, false},
+		{Remote{Server: "https://example.invalid"}, true},
+	} {
+		rendered, err := RenderPackage(HarnessClaude, "dev", tc.remote)
+		require.NoError(t, err)
+		for _, base := range []string{"SKILL.md", "agentsview-search-conversations.md"} {
+			content := strings.Join(strings.Fields(artifactByBase(t, rendered, base).Content), " ")
+			assert.Equal(t, tc.want, strings.Contains(content, retry), "%s remote=%q", base, tc.remote.Server)
+		}
+	}
 }
 
 func TestRemoteArgs(t *testing.T) {

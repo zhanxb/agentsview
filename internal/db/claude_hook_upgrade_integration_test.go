@@ -59,14 +59,14 @@ func TestClaudeHookOutputUpgradePreservesArchive(t *testing.T) {
 			parser.AgentQoder,
 			parser.AgentIcodemate,
 		},
-		db.ScopedDataVersionProviders(previous, db.CurrentDataVersion()),
+		db.ScopedDataVersionProviders(previous, previous+1),
 	)
 
 	archivePath := database.Path()
 	require.NoError(t, database.Close())
 	// A scoped upgrade must not ask for a full rebuild: the archive only
 	// needs the affected sources reparsed by an ordinary sync pass.
-	needsResync, fullRebuild, err := db.ArchiveResyncState(ctx, archivePath)
+	needsResync, fullRebuild, _, err := db.ArchiveResyncState(ctx, archivePath)
 	require.NoError(t, err)
 	assert.True(t, needsResync)
 	assert.False(t, fullRebuild)

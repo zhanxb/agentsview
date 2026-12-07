@@ -1,7 +1,13 @@
 import type { DbMessage as Message, DbToolCall as ToolCall } from "../api/generated/index.js";
 import type { BlockType } from "../stores/ui.svelte.js";
 import { LRUCache } from "./cache.js";
-import { isHookSuccessMessage, isSystemBoundaryMessage } from "./messages.js";
+import { isRecord } from "./is-record.js";
+import { bashCommandText } from "./tool-params.js";
+import {
+  isHookSuccessMessage,
+  isSkillInvocationMessage,
+  isSystemBoundaryMessage,
+} from "./messages.js";
 
 export type SegmentType = "text" | "thinking" | "tool" | "code" | "skill";
 
@@ -25,6 +31,20 @@ const THINKING_MARKED_RE = /\[Thinking\]\n?([\s\S]*?)\n?\[\/Thinking\]/g;
  * Used as fallback for old data that predates [/Thinking].
  */
 const THINKING_LEGACY_RE = /\[Thinking\]\n?([\s\S]*?)(?=\n\[|\n\n|$)/g;
+
+/**
+ * The envelope the parsers write for a skill_invocation row. The body is
+ * opaque Markdown, so only the outermost delimiters count: a literal
+ * `[/Skill]` inside it, such as in a code example, must not end it early.
+ */
+const SKILL_INVOCATION_RE = /^\[Skill: ([^\n]*?)\]\n([\s\S]*)\n\[\/Skill\]$/;
+
+/** Reads the whole skill body out of a skill_invocation row's content. */
+export function parseSkillInvocation(content: string): ContentSegment | null {
+  const m = SKILL_INVOCATION_RE.exec(content.trim());
+  if (!m) return null;
+  return { type: "skill", content: (m[2] ?? "").trim(), label: m[1] ?? "" };
+}
 
 /**
  * Skill blocks use [Skill: name]...[/Skill] delimiters,
@@ -433,6 +453,12 @@ export function parseContent(
  *  For Bash tools with multi-line commands, replaces truncated
  *  regex content with the full command from input_json and
  *  absorbs orphaned text fragments. */
+/** Decodes a tool call's input_json; a non-object input has no fields. */
+function toolInput(json: string): Record<string, unknown> {
+  const input: unknown = JSON.parse(json);
+  return isRecord(input) ? input : {};
+}
+
 export function enrichSegments(
   segments: ContentSegment[],
   toolCalls?: ToolCall[],
@@ -452,9 +478,9 @@ export function enrichSegments(
 
       if (tc.category === "Bash" && tc.input_json) {
         try {
-          const input = JSON.parse(tc.input_json);
+          const input = toolInput(tc.input_json);
           const fullCmd = input.command ?? input.cmd;
-          if (fullCmd && fullCmd.includes("\n")) {
+          if (typeof fullCmd === "string" && fullCmd.includes("\n")) {
             enriched.content = `$ ${fullCmd}`;
             // Absorb orphaned text segments from truncated command
             while (i + 1 < segments.length) {
@@ -489,8 +515,7 @@ export function enrichSegments(
       let content = "";
       if (tc.category === "Bash" && tc.input_json) {
         try {
-          const input = JSON.parse(tc.input_json);
-          const fullCmd = input.command ?? input.cmd;
+          const fullCmd = bashCommandText(toolInput(tc.input_json));
           if (fullCmd) {
             content = `$ ${fullCmd}`;
           }
@@ -499,13 +524,13 @@ export function enrichSegments(
         }
       } else if (tc.category === "Read" && tc.input_json) {
         try {
-          const input = JSON.parse(tc.input_json);
+          const input = toolInput(tc.input_json);
           const filePath = input.path ?? input.file_path;
-          if (filePath) {
-            content = String(filePath);
-          } else if (input.pattern) {
+          if (typeof filePath === "string" && filePath) {
+            content = filePath;
+          } else if (typeof input.pattern === "string" && input.pattern) {
             // Pi "find" tool mapped to Read — show the glob pattern
-            content = String(input.pattern);
+            content = input.pattern;
           }
         } catch {
           /* leave empty */
@@ -541,6 +566,9 @@ export function hasVisibleSegments(msg: Message, isVisible: (type: BlockType) =>
   // the body here would let an unrelated toggle hide the card, and would tie
   // every boundary card to the "user" role it carries for analytics.
   if (isSystemBoundaryMessage(msg)) return isVisible("system");
+  // A skill expansion is a system row, so the system toggle owns it rather
+  // than the user toggle its role would otherwise select.
+  if (isSkillInvocationMessage(msg)) return isVisible("system");
   const role: "user" | "assistant" = msg.role === "user" ? "user" : "assistant";
   const segs = enrichSegments(
     parseContent(msg.content, msg.has_tool_use, msg.id, msg.content_length),

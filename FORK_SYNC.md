@@ -294,6 +294,24 @@ git reset --hard <第 1 步记下的 SHA>                # 已提交但想重来
 
 > 上游发新 tag 了，按 FORK_SYNC.md 同步并打包，不用下载安装包。
 
+### 上游新增"每个 provider 必须有 fuzz 目标 / data-version corpus"的硬性测试（v0.50.0 实际发生）
+
+上游 v0.50.0 新增两个覆盖整个 Registry 的测试，新增 agent 时必须一起补，否则编译能过但测试红：
+
+1. **`TestProviderFuzzTargetsCoverRegistry`**：要求每个 agent 有 `FuzzProviderXxx` 函数。
+   对 OpenCode 家族，在 `internal/parser/provider_fuzz_cliagents_test.go` 的 family 列表加
+   `{AgentCodeFreeO, "codefree.db"}`，并在文件末尾加
+   `func FuzzProviderCodeFreeO(f *testing.F) { fuzzProvider(f, AgentCodeFreeO) }`。
+
+2. **`TestParsedOutputMatchesDataVersion`**：要求每个 agent 在
+   `internal/parser/testdata/data-version-corpus/<agent>/` 有语料，且在
+   `data-version-output-digests/` 有基准记录。做法：
+   - 复制 `corpus/opencode/opencode.db` 为 `corpus/codefree-o/codefree.db`（schema 兼容，解析器会重标记 ID）；
+   - 先跑一次测试，错误信息会直接给出 `record new inputs at data version N with digest X and provider digests {...}`；
+   - 按这个输出新建 `data-version-output-digests/N-X.json`，只写 codefree-o 的 providers，
+     **不要写 `bump: true`**（新 provider 用当前版本追加，参考已有的 opencode 追加记录）。
+   规则详见 `docs/agents/storage.md`。
+
 ### 上游改了 helper 函数签名（2026-11-19 实际发生过）
 
 上游 v0.47.0 把 `ListOpenCodeSessionMeta(dbPath)` 改成了 `ListOpenCodeSessionMeta(ctx, dbPath)`。

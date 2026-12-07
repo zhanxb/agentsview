@@ -128,6 +128,10 @@ func (Backend) OpenServeStore(
 	if err != nil {
 		return nil, err
 	}
+	if err := sizeServePool(ctx, store.DB(), store.cockroach); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
 	if err := prepareServeStore(ctx, store, target.Schema); err != nil {
 		_ = store.Close()
 		return nil, err
@@ -199,10 +203,15 @@ func prepareServeStore(ctx context.Context, store *Store, schema string) error {
 	if err != nil {
 		return err
 	}
-	if err := EnsureSchema(ctx, pool, schema); err != nil {
+	readOnly := false
+	base, err := EnsureServeBaseSchema(ctx, pool, schema)
+	if err != nil {
 		if !IsReadOnlyError(err) {
 			return fmt.Errorf("schema migration failed: %w", err)
 		}
+		readOnly = true
+	} else {
+		store.scheduleServeMaintenance(schema, base)
 	}
 	if err := checkSchemaUsage(ctx, pool, schema); err != nil {
 		if errors.Is(err, errNoSchemaUsage) {
@@ -215,6 +224,15 @@ func prepareServeStore(ctx context.Context, store *Store, schema string) error {
 	}
 	if err := CheckDataVersionCompat(ctx, pool); err != nil {
 		return err
+	}
+	if readOnly {
+		pending, err := pgUsageCountersBackfillPending(ctx, pool, schema, false)
+		if err != nil {
+			return fmt.Errorf("checking PostgreSQL usage counter readiness: %w", err)
+		}
+		if pending {
+			store.scheduleReadOnlyUsageCounterWatch(schema)
+		}
 	}
 	if err := store.DetectInsightGenerationAvailability(ctx); err != nil {
 		return fmt.Errorf(
@@ -305,6 +323,13 @@ func (Backend) OpenVectorSearcher(
 	if err != nil {
 		return nil, "", err
 	}
+	hasHalfvec, version, err := vectorHalfvecAvailable(ctx, pool)
+	if err != nil {
+		return nil, "", err
+	}
+	if reason := vectorUnavailableReason(hasHalfvec, version); reason != "" {
+		return nil, reason, nil
+	}
 	genID, dim, ok, err := LookupVectorGeneration(ctx, pool, gen.Fingerprint)
 	if err != nil {
 		return nil, "", fmt.Errorf("looking up PG vector generation: %w", err)
@@ -329,6 +354,9 @@ func (Backend) OpenVectorSearcher(
 // never imports this package; only this backend opens them, so any other
 // type is a programming error.
 func asStore(store storage.ReplicaStore) (*Store, error) {
+	if hosted, ok := store.(*HostedStore); ok {
+		return hosted.physical, nil
+	}
 	pgStore, ok := store.(*Store)
 	if !ok {
 		return nil, fmt.Errorf("pg store is %T, not *postgres.Store", store)

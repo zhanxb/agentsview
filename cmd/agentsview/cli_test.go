@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
@@ -41,11 +42,11 @@ func TestCLIArchiveStaleWarning(t *testing.T) {
 			require.NoError(t, executeCLIWithLegacyFlagCompat([]string{"session", "list", "--server", ts.URL, "--json"}, &stdout, &stderr))
 			decodeCLIJSON[cliSessionList](t, stdout.String())
 			assert.NotContains(t, stdout.String(), apiclient.ArchiveStaleWarning)
-			wantWarnings := 0
+			wantWarning := ""
 			if stale {
-				wantWarnings = 1
+				wantWarning = "Archive results may be stale.\n"
 			}
-			assert.Equal(t, wantWarnings, strings.Count(stderr.String(), apiclient.ArchiveStaleWarning))
+			assert.Equal(t, wantWarning, stderr.String())
 		})
 	}
 }
@@ -378,4 +379,86 @@ func TestExecuteCLIWithLegacyFlagCompatWarnsOnce(t *testing.T) {
 		"version output = %q", stdout.String())
 	want := "warning: deprecated single-dash long flags detected; use GNU-style long flags instead: -version -> --version\n"
 	assert.Equal(t, want, stderr.String())
+}
+
+// Deployments pass --pprof to whichever serve command they run, so every
+// command that serves the web UI must accept it, or the service fails to start
+// on an unknown flag. The deprecated top-level aliases are separate command
+// instances and are covered too.
+func TestServeCommandsAcceptHiddenPprofFlag(t *testing.T) {
+	for _, path := range []string{
+		"serve",
+		"replica clickhouse serve", "clickhouse serve",
+		"replica pg serve", "pg serve",
+	} {
+		t.Run(path, func(t *testing.T) {
+			cmd, rest, err := newRootCommand().Find(strings.Fields(path))
+			require.NoError(t, err)
+			require.Empty(t, rest)
+			require.NoError(t, cmd.ParseFlags([]string{"--pprof"}))
+			enabled, err := cmd.Flags().GetBool("pprof")
+			require.NoError(t, err)
+			assert.True(t, enabled)
+			assert.True(t, cmd.Flags().Lookup("pprof").Hidden,
+				"--pprof is a developer flag and stays out of help")
+		})
+	}
+}
+
+func TestCLICollectionOffMissing(t *testing.T) {
+	newAgentDataDir(t)
+	ts := sessionUsageRuntimeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(apiclient.NotCollectingHeader, "true")
+		http.NotFound(w, r)
+	})
+	var stdout, stderr bytes.Buffer
+	err := executeCLIWithLegacyFlagCompat([]string{"session", "get", "codex:missing", "--server", ts.URL, "--json"}, &stdout, &stderr)
+	require.Error(t, err)
+	writeCLIDiagnostic(&stderr, err)
+	lines := strings.SplitN(strings.TrimSpace(stderr.String()), "\n", 2)
+	require.Len(t, lines, 2)
+	assert.Equal(t, "Warning: "+apiclient.NotCollectingWarning, lines[0])
+	var diagnostic map[string]any
+	require.NoError(t, json.Unmarshal([]byte(lines[1]), &diagnostic))
+}
+
+func TestCLICollectionOffWatchLookupWarnsBeforeEnd(t *testing.T) {
+	newAgentDataDir(t)
+	release := make(chan struct{})
+	ts := sessionUsageRuntimeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/sessions/codex:watch":
+			w.Header().Set(apiclient.NotCollectingHeader, "true")
+			writeJSONResponse(w, `{"id":"codex:watch"}`)
+		case "/api/v1/sessions/codex:watch/watch":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.(http.Flusher).Flush()
+			<-release
+		default:
+			assert.Fail(t, "unexpected request", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+	started := make(chan string, 1)
+	var stdout, stderr bytes.Buffer
+	previous := sessionWatchStarted
+	sessionWatchStarted = func() { started <- stderr.String() }
+	t.Cleanup(func() { sessionWatchStarted = previous })
+	done := make(chan error, 1)
+	go func() {
+		done <- executeCLIWithLegacyFlagCompat([]string{"session", "watch", "codex:watch", "--server", ts.URL}, &stdout, &stderr)
+	}()
+	select {
+	case warning := <-started:
+		assert.Equal(t, 1, strings.Count(warning, "Warning: "+apiclient.NotCollectingWarning))
+	case <-time.After(10 * time.Second):
+		assert.Fail(t, "watch did not start")
+	}
+	close(release)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "watch did not stop")
+	}
 }

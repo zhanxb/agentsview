@@ -1,36 +1,34 @@
 package dbtest
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	gitlog "go.kenn.io/agentsview/internal/db/git"
+	"go.kenn.io/agentsview/internal/parser"
 )
 
 func SeedCommitLinks(t *testing.T, d *db.DB) {
 	t.Helper()
 	for i, id := range []string{"commit-live", "commit-trash", "commit-delete", "commit-clash"} {
-		SeedSession(t, d, id, "commit-project")
 		sha := "abc1234567890123456789012345678901234567"
 		if i == 3 {
 			sha = "abc1234ff7890123456789012345678901234567"
 		}
-		result := "[main " + sha + "] Save the change"
-		require.NoError(t, d.ReplaceSessionMessages(t.Context(), id, []db.Message{
-			{SessionID: id, Ordinal: 0, Role: "user", Content: "Record the parser fix"},
-			{SessionID: id, Ordinal: 1, Role: "assistant", HasToolUse: true, ToolCalls: []db.ToolCall{{ToolName: "Bash", Category: "Bash", ToolUseID: "commit-call", InputJSON: `{"command":"git commit -m change"}`, ResultContent: result, ResultEvents: []db.ToolResultEvent{{Source: "tool_result", Content: result}}}}},
-		}))
+		seedCommitTranscript(t, d, id, sha)
 	}
 	SeedSession(t, d, "commit-trailer", "commit-project")
 	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "commit-trailer", []db.Message{{SessionID: "commit-trailer", Ordinal: 0, Role: "user", Content: "Save the editor change", Timestamp: "2026-01-01T00:00:00Z"}}))
-	_, err := d.StoreTrailerCommitLinks(t.Context(), "trailer-repo", []gitlog.TrailerCommit{{SHA: strings.Repeat("b", 40), Sessions: []string{"claude:commit-trailer"}, Subject: "Editor change", CommittedAt: "2026-01-01T00:01:00Z"}})
+	_, err := d.StoreTrailerCommitLinks(t.Context(), "trailer-repo", "https://github.com/example/trailer-repo.git", []gitlog.TrailerCommit{{SHA: strings.Repeat("b", 40), Sessions: []string{"claude:commit-trailer"}, Subject: "Editor change", CommittedAt: "2026-01-01T00:01:00Z"}})
 	require.NoError(t, err)
 	require.NoError(t, d.SoftDeleteSession(t.Context(), "commit-trash"))
 	SeedSession(t, d, "commit-order", "commit-project")
-	_, err = d.StoreTrailerCommitLinks(t.Context(), "order-repo", []gitlog.TrailerCommit{
+	_, err = d.StoreTrailerCommitLinks(t.Context(), "order-repo", "git@github.com:example/order-repo.git", []gitlog.TrailerCommit{
 		{SHA: strings.Repeat("e", 40), Sessions: []string{"claude:commit-order"}, Subject: "First", CommittedAt: "2026-01-01T00:01:00Z"},
 		{SHA: strings.Repeat("d", 40), Sessions: []string{"claude:commit-order"}, Subject: "Second", CommittedAt: "2026-01-01T00:02:00Z"},
 	})
@@ -40,13 +38,21 @@ func SeedCommitLinks(t *testing.T, d *db.DB) {
 func AssertCommitLinkParity(t *testing.T, local *db.DB, store db.CommitLinkReader) {
 	t.Helper()
 	queries := []string{"ABC1234567890123456789012345678901234567", "abc1234", "abc123456", "deadbee", strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("a", 64)}
-	want, err := local.CommitSessionLinks(t.Context(), queries)
+	want, err := local.CommitSessionLinks(t.Context(), queries, "")
 	require.NoError(t, err)
-	got, err := store.CommitSessionLinks(t.Context(), queries)
+	got, err := store.CommitSessionLinks(t.Context(), queries, "")
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
 	require.NotEmpty(t, got.Commits[0].Links)
 	assert.Equal(t, "Save the change", got.Commits[0].Links[0].Subject)
+	// Verify origin-scoped lookups match across backends.
+	for _, origin := range []string{"github.com/example/trailer-repo", "https://github.com/example/order-repo.git", "github.com/example/other"} {
+		wantOrigin, err := local.CommitSessionLinks(t.Context(), []string{strings.Repeat("b", 40), strings.Repeat("e", 40)}, origin)
+		require.NoError(t, err)
+		gotOrigin, err := store.CommitSessionLinks(t.Context(), []string{strings.Repeat("b", 40), strings.Repeat("e", 40)}, origin)
+		require.NoError(t, err)
+		assert.Equal(t, wantOrigin, gotOrigin, "origin=%s", origin)
+	}
 	for _, id := range []string{"commit-live", "commit-trash", "commit-delete", "commit-trailer", "commit-order", "unknown"} {
 		want, err := local.SessionCommitLinks(t.Context(), id)
 		require.NoError(t, err)
@@ -70,7 +76,7 @@ func AssertCommitLinkParity(t *testing.T, local *db.DB, store db.CommitLinkReade
 	for i := range batch {
 		batch[i] = strings.Repeat("a", 64)
 	}
-	result, err := store.CommitSessionLinks(t.Context(), batch)
+	result, err := store.CommitSessionLinks(t.Context(), batch, "")
 	require.NoError(t, err)
 	require.Len(t, result.Commits, 200)
 	assert.Empty(t, result.Commits[199].Links)
@@ -119,7 +125,7 @@ func AssertRetainedCommitLinkScope(t *testing.T, local *db.DB, reader func() db.
 // AssertTrailerIncrementalPush checks changes without rewriting the transcript.
 func AssertTrailerIncrementalPush(t *testing.T, local *db.DB, reader func() db.CommitLinkReader, push func()) {
 	t.Helper()
-	_, err := local.StoreTrailerCommitLinks(t.Context(), "trailer-repo", []gitlog.TrailerCommit{
+	_, err := local.StoreTrailerCommitLinks(t.Context(), "trailer-repo", "https://github.com/example/trailer-repo.git", []gitlog.TrailerCommit{
 		{SHA: strings.Repeat("c", 40), Sessions: []string{"claude:commit-trailer"}, Subject: "Amended editor change", CommittedAt: "2026-01-01T00:01:00Z"},
 	})
 	require.NoError(t, err)
@@ -144,4 +150,72 @@ func AssertRetainedCommitLink(t *testing.T, reader db.CommitLinkReader, want boo
 	assert.Equal(t, "abc1234567890123456789012345678901234567", links.Commits[0].SHA)
 	assert.True(t, links.Commits[0].Missing)
 	assert.Nil(t, links.Commits[0].Turn)
+}
+
+func seedCommitTranscript(t *testing.T, d *db.DB, id, sha string) {
+	t.Helper()
+	SeedSession(t, d, id, "commit-project")
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), id, []db.Message{
+		{SessionID: id, Ordinal: 0, Role: "user", Content: "Record the parser fix", Timestamp: "2026-01-01T00:00:00Z"},
+	}))
+	trailerID := "claude:" + id
+	if def, ok := parser.AgentByPrefix(id); ok && def.IDPrefix != "" {
+		trailerID = id
+	}
+	_, err := d.StoreTrailerCommitLinks(t.Context(), "/work/commit-repo", "https://github.com/example/commit-repo.git", []gitlog.TrailerCommit{{
+		SHA:         sha,
+		Branch:      "main",
+		Subject:     "Save the change",
+		CommittedAt: "2026-01-01T00:01:00Z",
+		Sessions:    []string{trailerID},
+	}})
+	require.NoError(t, err)
+}
+
+// SeedRetainedCommitLink creates trailer evidence for a deleted session.
+func SeedRetainedCommitLink(t *testing.T, d *db.DB, id, sha string) {
+	t.Helper()
+	seedCommitTranscript(t, d, id, sha)
+	require.NoError(t, d.DeleteSession(t.Context(), id))
+}
+
+func RebuildCommitArchive(t *testing.T, source *db.DB, policy config.ArchiveContent) *db.DB {
+	t.Helper()
+	rebuilt := OpenTestDB(t)
+	rebuilt.SetArchiveContent(policy)
+	require.NoError(t, rebuilt.CopyArchiveIdentityFrom(t.Context(), source.Path()))
+	require.NoError(t, rebuilt.CopySyncStateFrom(t.Context(), source.Path()))
+	require.NoError(t, rebuilt.CopyExcludedSessionsFrom(t.Context(), source.Path()))
+	require.NoError(t, rebuilt.CopyCommitTrailersFrom(t.Context(), source.Path()))
+	_, err := rebuilt.CopyTrashedDataFrom(t.Context(), source.Path())
+	require.NoError(t, err)
+	_, err = rebuilt.CopyOrphanedDataFrom(t.Context(), source.Path())
+	require.NoError(t, err)
+	require.NoError(t, rebuilt.CopySessionMetadataFrom(t.Context(), source.Path()))
+	return rebuilt
+}
+
+func AssertSharedCommitLinks(t *testing.T, reader db.CommitLinkReader, shared int, distinct ...string) {
+	t.Helper()
+	links, err := reader.SessionCommitLinks(t.Context(), "shared")
+	require.NoError(t, err)
+	require.Len(t, links.Commits, shared)
+	matches, err := reader.CommitSessionLinks(t.Context(), []string{strings.Repeat("a", 40), strings.Repeat("c", 40), strings.Repeat("d", 40)}, "")
+	require.NoError(t, err)
+	require.Len(t, matches.Commits[0].Links, shared)
+	links, err = reader.SessionCommitLinks(t.Context(), "distinct")
+	require.NoError(t, err)
+	var shas []string
+	for _, link := range links.Commits {
+		shas = append(shas, link.SHA)
+	}
+	assert.ElementsMatch(t, distinct, shas)
+	for _, match := range matches.Commits[1:] {
+		if slices.Contains(distinct, match.SHA) {
+			require.Len(t, match.Links, 1)
+			assert.Equal(t, "distinct", match.Links[0].SessionID)
+		} else {
+			assert.Empty(t, match.Links)
+		}
+	}
 }

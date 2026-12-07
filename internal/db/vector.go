@@ -11,7 +11,7 @@ import (
 // at all). Backends with more specific context wrap this classification with
 // SemanticUnavailableError.
 var ErrSemanticUnavailable = errors.New(
-	"semantic search not available: enable [vector] in config.toml and run 'agentsview index embeddings build'")
+	"semantic search not available: run 'agentsview index embeddings build' or turn it on in Settings → Embeddings → Turn on")
 
 // SemanticUnavailableError carries a backend-specific reason while retaining
 // ErrSemanticUnavailable as its machine-readable classification. Its rendered
@@ -46,6 +46,11 @@ func NewSemanticUnavailableError(reason string) error {
 // disabled".
 var ErrSemanticTransient = errors.New(
 	"semantic search embeddings endpoint is unavailable; the request can be retried")
+
+// ErrDataPreparing is returned by replica read paths whose derived tables or
+// usage counters are still being backfilled in the background after startup.
+// HTTP handlers map it to a retryable 503 with Retry-After.
+var ErrDataPreparing = errors.New("data is still being prepared; retry shortly")
 
 // VectorHit is one unit-level semantic search hit, ranked best first.
 // Ordinal is the anchor ordinal: for a run document, the member message
@@ -159,6 +164,24 @@ func (db *DB) SetVectorSearcher(v VectorSearcher) {
 	db.vectorMu.Lock()
 	defer db.vectorMu.Unlock()
 	db.vectorSearcher = v
+	if v != nil {
+		db.vectorUnavailableErr = nil
+	}
+}
+
+// SetVectorUnavailableError sets (or clears with nil) the error returned by
+// semantic and hybrid search when no VectorSearcher is wired yet, such as
+// while deferred startup initialization is running or after setup failed.
+func (db *DB) SetVectorUnavailableError(err error) {
+	db.vectorMu.Lock()
+	defer db.vectorMu.Unlock()
+	db.vectorUnavailableErr = err
+}
+
+func (db *DB) vectorUnavailableError() error {
+	db.vectorMu.RLock()
+	defer db.vectorMu.RUnlock()
+	return db.vectorUnavailableErr
 }
 
 // SetRecallVectorSearcher wires (or clears with nil) semantic recall search.

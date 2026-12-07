@@ -135,6 +135,7 @@ func (e *Engine) ParseDiff(ctx context.Context, opts ParseDiffOptions) (*ParseDi
 	// instead of parsing every remaining file just to drain it.
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	runCtx = parser.WithClaudeSubagentIndex(runCtx, parser.NewLazyClaudeSubagentIndex())
 	runCtx = parser.WithProjectRootMemo(runCtx)
 	runCtx = parser.WithCodexParentInventoryBatch(runCtx)
 	results := e.startWorkers(runCtx, files)
@@ -362,26 +363,7 @@ func (e *Engine) resolveParseDiffAgents(
 func sortAndLimitParseDiffFiles(ctx context.Context,
 	files []parser.DiscoveredFile, limit int,
 ) ([]parser.DiscoveredFile, map[string]bool, bool) {
-	mtimes := make(map[string]int64, len(files))
-	for _, f := range files {
-		if m, ok := parseDiffDiscoveryMtime(f); ok {
-			mtimes[f.Path] = m
-			continue
-		}
-		m, err := discoveredFileMtime(ctx, f)
-		if err != nil {
-			m = 0
-		}
-		mtimes[f.Path] = m
-	}
-	sort.SliceStable(files, func(i, j int) bool {
-		mi, mj := mtimes[files[i].Path], mtimes[files[j].Path]
-		if mi != mj {
-			return mi > mj
-		}
-		return files[i].Path < files[j].Path
-	})
-
+	sortDiscoveredFilesByMtime(ctx, files)
 	cutPaths := map[string]bool{}
 	limited := false
 	if limit > 0 && len(files) > limit {
@@ -392,6 +374,41 @@ func sortAndLimitParseDiffFiles(ctx context.Context,
 		files = files[:limit]
 	}
 	return files, cutPaths, limited
+}
+
+func sortDiscoveredFilesByMtime(ctx context.Context, files []parser.DiscoveredFile) {
+	mtimes := make(map[firstImportSource]int64, len(files))
+	for _, f := range files {
+		mtimes[firstImportSource{f.Agent, f.Path}] = discoveredFileOrderingMtime(ctx, f)
+	}
+	sort.SliceStable(files, func(i, j int) bool {
+		mi := mtimes[firstImportSource{files[i].Agent, files[i].Path}]
+		mj := mtimes[firstImportSource{files[j].Agent, files[j].Path}]
+		if mi != mj {
+			return mi > mj
+		}
+		return files[i].Path < files[j].Path
+	})
+}
+
+func discoveredFileOrderingMtime(ctx context.Context, file parser.DiscoveredFile) int64 {
+	mtime, ok := parseDiffDiscoveryMtime(file)
+	if !ok && file.ProviderSource != nil {
+		mtime, ok = parser.SourceWatermarkOnlyMTimeNS(*file.ProviderSource)
+	}
+	if !ok {
+		var err error
+		mtime, err = discoveredFileMtime(ctx, file)
+		if err != nil {
+			return 0
+		}
+	}
+	if file.Agent == parser.AgentClaude {
+		if companionMtime, err := claudeSubagentMetaEffectiveMtime(ctx, file.Path, mtime); err == nil {
+			mtime = companionMtime
+		}
+	}
+	return mtime
 }
 
 // parseDiffDiscoveryMtime returns a per-source mtime captured at provider
