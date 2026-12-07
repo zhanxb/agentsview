@@ -127,6 +127,9 @@ check_contains internal/sync/opencode_container_gate.go 'AgentCodeFreeO'        
 check_contains frontend/src/lib/utils/agents.ts      'codefree-o'                "前端 agents.ts 注册"
 check_contains docs/internal/session-format-sources.md 'CodeFree-O'              "格式来源文档条目"
 check_contains desktop/src-tauri/tauri.conf.json     '"endpoints"[[:space:]]*:[[:space:]]*\[\]' "tauri updater 端点已清空"
+# v0.50.0 起 build.rs 要求 pubkey 是可解析的 minisign key（NOT_SET 会让构建失败）；
+# 用官方公钥（公开信息）通过校验，靠空 endpoints 阻止实际更新检查。
+check_contains desktop/src-tauri/tauri.conf.json     '"pubkey"[[:space:]]*:[[:space:]]*"dW50cnVzdGVk' "tauri pubkey 为合法官方公钥（构建校验要求）"
 check_contains README_zh.md                          'CodeFree-O'                "中文说明存在"
 
 # ---------- 4. 版本号一致性（提示，不阻断） ----------

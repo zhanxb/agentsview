@@ -28,7 +28,8 @@
 
 **版本号为什么要跟着改？**
 
-上游的桌面版本号（`tauri.conf.json`）长期停在 `0.12.1`，与 CLI 版本（`0.46.1`）是两条线。
+上游自己的桌面版本号（`tauri.conf.json`）长期停在 `0.12.1`，与 CLI 版本（现已 `v0.50.x`）
+是两条独立的线。
 我们把桌面版本号对齐 tag，好处是安装包文件名直接体现同步到了哪一版
 （`AgentsView_0.47.0_x64-setup.exe`），覆盖安装时 Windows 也能正确识别为升级。
 `Cargo.toml` 和 `frontend/package.json` 的 `0.1.0` 不用动，它们不影响安装包文件名。
@@ -118,20 +119,26 @@ grep -n '"version"' desktop/src-tauri/tauri.conf.json
 
 ```json
 "productName": "AgentsView",
-"version": "0.47.0",
+"version": "0.50.0",
 ```
 
 ⚠️ 这个文件同时是我们的"防自动更新"改动点，必须保持：
 
 ```json
 "updater": {
-  "pubkey": "NOT_SET",
+  "pubkey": "<上游官方公钥，与 upstream 的 tauri.conf.json 保持一致>",
   "endpoints": []
 }
 ```
 
-`endpoints` 不能有内容。否则应用会去查上游更新清单——虽然因签名公钥不匹配装不上，
-但每次启动都会弹"下载失败"，很烦。`pubkey` 字段也不能删，插件反序列化要求它存在。
+关键在 **`endpoints` 必须为空数组**：没有端点，应用就不会发起更新检查，也不会被更新成原版。
+
+`pubkey` 的注意事项（v0.50.0 起有变）：早期填 `NOT_SET` 占位即可，但上游新增了
+`desktop/src-tauri/build.rs` 公钥校验，`NOT_SET` 不是合法 base64/minisign key，
+**会让桌面构建直接 panic**（`plugins.updater.pubkey is not base64`）。
+现在必须填**官方公钥**——它是公开信息（直接复制上游 `tauri.conf.json` 的 `pubkey` 值），
+不是私钥，放进 fork 没有安全风险；我们没有官方私钥，更新包签名仍无法通过校验，
+再加上空 endpoints，双保险。这条改动已纳入 `fork-verify.sh` 完整性检查。
 
 ---
 
@@ -379,12 +386,12 @@ GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com.proxy GIT_CONFIG_VAL
 可用 `CODEFREEO_DIR` 或配置项 `codefreeo_dirs` 覆盖。
 
 **Q：安装包版本号和上游 CLI 版本号不一样，正常吗？**
-正常。上游桌面版有自己的版本线（长期是 `0.12.1`），CLI 是 `v0.46.x`。我们让桌面版对齐 tag，
+正常。上游官方桌面版有自己的版本线（长期是 `0.12.1`），CLI 是 `v0.50.x`。我们让桌面版对齐 tag，
 所以两者一致；上游官方桌面包则不会。
 
 **Q：会不会被自动更新成原版？**
-不会。产物没有官方签名私钥，`pubkey` 是 `NOT_SET`，更新包签名校验必然失败；
-现在 `endpoints` 也为空，连检查都不会发起。
+不会。我们保留了官方公钥（构建校验要求），但没有官方**私钥**，无法伪造通过签名校验的更新包；
+更关键的是 `endpoints` 为空，应用根本不会发起更新检查。双保险。
 
 **Q：能不能改回跟 main 同步？**
 可以，`git merge upstream/main` 即可。但会失去"版本边界清晰、只同步发版代码"的好处，
